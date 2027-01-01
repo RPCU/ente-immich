@@ -187,12 +187,13 @@ func apiKey(r *http.Request) string {
 	return q.Get("apiKey")
 }
 
-// clientAddr is the client as the gateway saw it: the first X-Forwarded-For
-// hop when there is one, else the connection's address.
+// clientAddr is the client as the gateway saw it: the LAST X-Forwarded-For
+// entry, the one the gateway appended. Earlier entries come from the client
+// itself and can be anything, so they never pick the rate-limit bucket.
 func clientAddr(r *http.Request) string {
 	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-		first, _, _ := strings.Cut(xff, ",")
-		if ip := net.ParseIP(strings.TrimSpace(first)); ip != nil {
+		last := xff[strings.LastIndex(xff, ",")+1:]
+		if ip := net.ParseIP(strings.TrimSpace(last)); ip != nil {
 			return ip.String()
 		}
 	}

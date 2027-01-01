@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"flag"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -179,6 +180,21 @@ func TestFailedAuthIsRateLimited(t *testing.T) {
 	}
 	if res, _ := f.do(t, "GET", "/api/users/me", f.keyAna, nil, "X-Forwarded-For", "198.51.100.1"); res.StatusCode != 200 {
 		t.Errorf("another client: %d", res.StatusCode)
+	}
+}
+
+// A client can't dodge the limit by sending its own X-Forwarded-For: only the
+// entry the gateway appends (the last one) counts.
+func TestSpoofedForwardedForDoesNotEscapeTheLimit(t *testing.T) {
+	f := setup(t)
+	for i := 0; i < failedAuthLimit; i++ {
+		spoof := fmt.Sprintf("10.0.0.%d, 203.0.113.9", i)
+		if res, _ := f.do(t, "GET", "/api/users/me", "rpcu_imm_wrong", nil, "X-Forwarded-For", spoof); res.StatusCode != 401 {
+			t.Fatalf("attempt %d: %d", i, res.StatusCode)
+		}
+	}
+	if res, _ := f.do(t, "GET", "/api/users/me", f.keyAna, nil, "X-Forwarded-For", "10.9.9.9, 203.0.113.9"); res.StatusCode != 429 {
+		t.Errorf("spoofed first entries escaped the limit: %d", res.StatusCode)
 	}
 }
 

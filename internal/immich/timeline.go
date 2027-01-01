@@ -61,7 +61,8 @@ func (a *API) timeBuckets(w http.ResponseWriter, r *http.Request, c caller) {
 	}
 	out := []bucket{}
 	for _, it := range c.lib.Search(q) {
-		m := formatTime(month(it))
+		// Immich sends the month's first day as a bare date ("2026-12-01").
+		m := month(it).Format(time.DateOnly)
 		if n := len(out); n > 0 && out[n-1].TimeBucket == m {
 			out[n-1].Count++
 			continue
