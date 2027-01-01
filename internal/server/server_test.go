@@ -1,0 +1,293 @@
+package server
+
+import (
+	"context"
+	"errors"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"regexp"
+	"strings"
+	"testing"
+
+	"github.com/RPCU/ente-immich/internal/auth"
+	"github.com/RPCU/ente-immich/internal/config"
+	"github.com/RPCU/ente-immich/internal/fakemuseum"
+	"github.com/RPCU/ente-immich/internal/library"
+	"github.com/RPCU/ente-immich/internal/store"
+)
+
+// fakeAuth signs in whoever it is told to.
+type fakeAuth struct {
+	id  auth.Identity
+	err error
+}
+
+func (f *fakeAuth) Login(w http.ResponseWriter, r *http.Request, _ string, _ bool) error {
+	http.Redirect(w, r, "https://issuer.example/authorize", http.StatusFound)
+	return nil
+}
+
+func (f *fakeAuth) Callback(http.ResponseWriter, *http.Request) (auth.Identity, error) {
+	return f.id, f.err
+}
+
+type fixture struct {
+	m      *fakemuseum.Museum
+	ana    *fakemuseum.Account
+	auth   *fakeAuth
+	store  *store.Memory
+	h      http.Handler
+	cookie string
+	csrf   string
+}
+
+func setup(t *testing.T) *fixture {
+	t.Helper()
+	m := fakemuseum.New()
+	t.Cleanup(m.Close)
+	f := &fixture{m: m, ana: m.AddAccount("ana@example.com", "pw"), store: store.NewMemory()}
+	f.auth = &fakeAuth{id: auth.Identity{Subject: "sub-ana", Email: " Ana@Example.com "}}
+	cfg := config.Config{PublicURL: "https://photos-link.example", ImmichURL: "http://ente-immich.ente.svc:8081"}
+	c := m.Client()
+	s, err := New(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)), f.auth, c, f.store, library.NewRegistry(c))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.h = s.Handler()
+	return f
+}
+
+func (f *fixture) do(t *testing.T, method, path string, form url.Values) (*httptest.ResponseRecorder, string) {
+	t.Helper()
+	var body io.Reader
+	if form != nil {
+		body = strings.NewReader(form.Encode())
+	}
+	r := httptest.NewRequest(method, "https://photos-link.example"+path, body)
+	if form != nil {
+		r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	}
+	if f.cookie != "" {
+		r.Header.Set("Cookie", f.cookie)
+	}
+	w := httptest.NewRecorder()
+	f.h.ServeHTTP(w, r)
+	page := w.Body.String()
+	if m := regexp.MustCompile(`name="csrf" value="([^"]+)"`).FindStringSubmatch(page); m != nil {
+		f.csrf = m[1]
+	}
+	return w, page
+}
+
+// signIn goes through the callback and keeps the session cookie.
+func (f *fixture) signIn(t *testing.T) {
+	t.Helper()
+	w, _ := f.do(t, "GET", "/callback?code=x&state=y", nil)
+	if w.Code != http.StatusSeeOther || w.Header().Get("Location") != "/" {
+		t.Fatalf("callback: %d %s", w.Code, w.Header())
+	}
+	c := w.Result().Cookies()[0]
+	if c.Name != "__Host-ente-immich" || !c.Secure || !c.HttpOnly || c.SameSite != http.SameSiteLaxMode || c.Path != "/" || c.Domain != "" {
+		t.Errorf("cookie: %+v", c)
+	}
+	f.cookie = c.Name + "=" + c.Value
+	f.do(t, "GET", "/", nil)
+}
+
+func (f *fixture) post(t *testing.T, path string, fields ...string) (*httptest.ResponseRecorder, string) {
+	form := url.Values{"csrf": {f.csrf}}
+	for i := 0; i+1 < len(fields); i += 2 {
+		form.Set(fields[i], fields[i+1])
+	}
+	return f.do(t, "POST", path, form)
+}
+
+var keyPattern = regexp.MustCompile(`rpcu_imm_[A-Za-z0-9_-]{43}`)
+
+func (f *fixture) connect(t *testing.T) string {
+	t.Helper()
+	w, page := f.post(t, "/link", "password", "pw")
+	key := keyPattern.FindString(page)
+	if w.Code != 200 || key == "" {
+		t.Fatalf("connect: %d %s", w.Code, page)
+	}
+	return key
+}
+
+func (f *fixture) keyWorks(t *testing.T, key string) bool {
+	t.Helper()
+	l, err := f.store.ByKey(context.Background(), key)
+	return err == nil && l != nil
+}
+
+func TestSignedOutPage(t *testing.T) {
+	f := setup(t)
+	w, page := f.do(t, "GET", "/", nil)
+	if w.Code != 200 || !strings.Contains(page, `href="/login"`) || strings.Contains(page, "password") {
+		t.Errorf("%d %s", w.Code, page)
+	}
+	h := w.Header()
+	csp := h.Get("Content-Security-Policy")
+	if !strings.Contains(csp, "script-src 'self'") || !strings.Contains(csp, "frame-ancestors 'none'") {
+		t.Errorf("CSP: %q", csp)
+	}
+	if h.Get("X-Frame-Options") != "DENY" || h.Get("Cache-Control") != "no-store" || h.Get("X-Content-Type-Options") != "nosniff" {
+		t.Errorf("headers: %v", h)
+	}
+	if strings.Contains(page, "<script>") || strings.Contains(page, "onclick") {
+		t.Error("inline script")
+	}
+}
+
+func TestConnectFlow(t *testing.T) {
+	f := setup(t)
+	f.signIn(t)
+	_, page := f.do(t, "GET", "/", nil)
+	if !strings.Contains(page, `value="ana@example.com" disabled`) || !strings.Contains(page, `name="password"`) || strings.Contains(page, `name="code"`) {
+		t.Fatalf("connect form: %s", page)
+	}
+	if w, _ := f.do(t, "POST", "/link", url.Values{"password": {"pw"}}); w.Code != http.StatusForbidden {
+		t.Errorf("no CSRF token: %d", w.Code)
+	}
+	if w, _ := f.do(t, "POST", "/link", url.Values{"password": {"pw"}, "csrf": {"forged"}}); w.Code != http.StatusForbidden {
+		t.Errorf("wrong CSRF token: %d", w.Code)
+	}
+	if w, page := f.post(
+		t,
+		"/link",
+		"password",
+		"nope",
+	); w.Code != 400 || !strings.Contains(page, "That master password is wrong.") ||
+		strings.Contains(page, "nope") {
+		t.Errorf("wrong password: %d %s", w.Code, page)
+	}
+	key := f.connect(t)
+	_, page = f.do(t, "GET", "/", nil)
+	for _, want := range []string{"https://photos-link.example", "http://ente-immich.ente.svc:8081", "Connected since", "Disconnect", "New key", "TREK", "Dawarich"} {
+		if !strings.Contains(page, want) {
+			t.Errorf("linked page lacks %q", want)
+		}
+	}
+	if strings.Contains(page, key) {
+		t.Error("the key is shown again")
+	}
+	if !f.keyWorks(t, key) {
+		t.Error("key not stored")
+	}
+	if l, _ := f.store.Get(context.Background(), "sub-ana"); l == nil || l.Email != "ana@example.com" {
+		t.Errorf("link: %+v", l)
+	}
+}
+
+func TestConnectWithTOTP(t *testing.T) {
+	f := setup(t)
+	f.ana.TOTP = "654321"
+	f.signIn(t)
+	_, page := f.post(t, "/link", "password", "pw")
+	if !strings.Contains(page, `name="code"`) || strings.Contains(page, `name="password"`) || strings.Contains(page, "rpcu_imm_") {
+		t.Fatalf("code step: %s", page)
+	}
+	if _, page := f.post(t, "/link/code", "code", "000000"); !strings.Contains(page, "That code is wrong") || !strings.Contains(page, `name="code"`) {
+		t.Fatalf("wrong code: %s", page)
+	}
+	_, page = f.post(t, "/link/code", "code", "654321")
+	if key := keyPattern.FindString(page); key == "" || !f.keyWorks(t, key) {
+		t.Fatalf("right code: %s", page)
+	}
+}
+
+func TestConnectAttemptsAreLimited(t *testing.T) {
+	f := setup(t)
+	f.signIn(t)
+	for i := 0; i < linkAttempts; i++ {
+		f.post(t, "/link", "password", "nope")
+	}
+	if _, page := f.post(t, "/link", "password", "pw"); !strings.Contains(page, "Too many attempts") {
+		t.Errorf("after %d attempts: %s", linkAttempts, page)
+	}
+}
+
+func TestNewKeyRevokesTheOldOne(t *testing.T) {
+	f := setup(t)
+	f.signIn(t)
+	old := f.connect(t)
+	_, page := f.post(t, "/key")
+	key := keyPattern.FindString(page)
+	if key == "" || key == old || !f.keyWorks(t, key) || f.keyWorks(t, old) {
+		t.Errorf("new %q old %q", key, old)
+	}
+}
+
+func TestDisconnectForgetsAndLogsOut(t *testing.T) {
+	f := setup(t)
+	f.signIn(t)
+	key := f.connect(t)
+	_, page := f.post(t, "/unlink")
+	if !strings.Contains(page, "Disconnected") {
+		t.Fatal(page)
+	}
+	if l, _ := f.store.Get(context.Background(), "sub-ana"); l != nil || f.keyWorks(t, key) {
+		t.Error("link or key kept")
+	}
+	if f.m.LoggedOut() != 1 || f.m.Token(f.ana) != nil {
+		t.Errorf("Ente session not ended: %d", f.m.LoggedOut())
+	}
+}
+
+func TestReconnectKeepsTheKey(t *testing.T) {
+	f := setup(t)
+	f.signIn(t)
+	key := f.connect(t)
+	_ = f.store.MarkBroken(context.Background(), "sub-ana")
+	_, page := f.do(t, "GET", "/", nil)
+	if !strings.Contains(page, "Connect again") || !strings.Contains(page, `name="password"`) {
+		t.Fatalf("broken page: %s", page)
+	}
+	_, page = f.post(t, "/link", "password", "pw")
+	if keyPattern.FindString(page) != "" || !strings.Contains(page, "keep working") || !f.keyWorks(t, key) {
+		t.Errorf("reconnect: %s", page)
+	}
+	if l, _ := f.store.Get(context.Background(), "sub-ana"); l.Broken {
+		t.Error("still broken")
+	}
+}
+
+func TestUnverifiedEmailIsRefused(t *testing.T) {
+	f := setup(t)
+	f.auth.err = auth.ErrNotVerified
+	w, page := f.do(t, "GET", "/callback", nil)
+	if w.Code != http.StatusForbidden || !strings.Contains(page, "not verified") || len(w.Result().Cookies()) != 0 {
+		t.Errorf("%d %s", w.Code, page)
+	}
+	f.auth.err = errors.New("state mismatch")
+	if w, _ := f.do(t, "GET", "/callback", nil); w.Code != 400 {
+		t.Errorf("failed sign-in: %d", w.Code)
+	}
+}
+
+func TestPostsNeedASession(t *testing.T) {
+	f := setup(t)
+	for _, p := range []string{"/link", "/link/code", "/key", "/unlink"} {
+		if w, _ := f.do(t, "POST", p, url.Values{"csrf": {"x"}}); w.Code != http.StatusUnauthorized {
+			t.Errorf("%s: %d", p, w.Code)
+		}
+	}
+}
+
+func TestTheAPIIsNotServedHere(t *testing.T) {
+	f := setup(t)
+	for _, p := range []string{"/api/search/metadata", "/api/server/ping", "/api/users/me"} {
+		if w, _ := f.do(t, "GET", p, nil); w.Code != 404 {
+			t.Errorf("GET %s: %d", p, w.Code)
+		}
+	}
+	if w, _ := f.do(t, "POST", "/api/search/metadata", url.Values{}); w.Code != 404 {
+		t.Errorf("POST: %d", w.Code)
+	}
+	if w, _ := f.do(t, "GET", "/static/copy.js", nil); w.Code != 200 {
+		t.Errorf("copy.js: %d", w.Code)
+	}
+}

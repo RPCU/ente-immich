@@ -1,0 +1,49 @@
+{
+  "albums": {
+    "count": 0,
+    "facets": [],
+    "items": [],
+    "nextPage": null,
+    "total": 0
+  },
+  "assets": {
+    "count": 1,
+    "facets": [],
+    "items": [
+      {
+        "checksum": "",
+        "createdAt": "2024-05-01T12:00:00.000Z",
+        "deviceAssetId": "00000000-0000-4000-8000-0000000003f0",
+        "deviceId": "ente",
+        "duplicateId": null,
+        "duration": "0:00:00.000000",
+        "fileCreatedAt": "2024-05-01T12:00:00.000Z",
+        "fileModifiedAt": "2024-05-01T12:00:00.000Z",
+        "hasMetadata": true,
+        "id": "00000000-0000-4000-8000-0000000003f0",
+        "isArchived": false,
+        "isFavorite": true,
+        "isOffline": false,
+        "isTrashed": false,
+        "libraryId": null,
+        "livePhotoVideoId": null,
+        "localDateTime": "2024-05-01T14:00:00.000Z",
+        "originalFileName": "a.jpg",
+        "originalMimeType": "image/jpeg",
+        "originalPath": "ente/1008",
+        "ownerId": "00000000-0000-4000-b000-0000000003e9",
+        "people": [],
+        "resized": true,
+        "stack": null,
+        "tags": [],
+        "thumbhash": null,
+        "type": "IMAGE",
+        "unassignedFaces": [],
+        "updatedAt": "2023-11-14T22:13:20.014Z",
+        "visibility": "timeline"
+      }
+    ],
+    "nextPage": null,
+    "total": 1
+  }
+}

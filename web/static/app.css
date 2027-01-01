@@ -1,0 +1,76 @@
+/* Palette of the RPCU homepage (atlas, glance.yml `theme`), as in announce. */
+:root {
+  color-scheme: dark;
+  --bg: hsl(222 44% 11%);
+  --card: hsl(222 40% 16.5%);
+  --card-2: hsl(222 36% 21%);
+  --line: hsl(222 30% 26%);
+  --text: hsl(215 35% 90%);
+  --dim: hsl(217 20% 68%);
+  --primary: hsl(199 76% 58%);
+  --on-primary: hsl(222 50% 9%);
+  --bad: hsl(352 80% 69%);
+  --shadow: 0 24px 64px -16px rgb(0 0 0 / .6);
+}
+@media (prefers-color-scheme: light) {
+  :root {
+    color-scheme: light;
+    --bg: hsl(212 40% 95%); --card: #fff; --card-2: hsl(212 38% 93%); --line: hsl(214 28% 84%);
+    --text: hsl(220 40% 17%); --dim: hsl(218 18% 40%); --primary: hsl(219 52% 34%); --on-primary: #fff;
+    --bad: hsl(352 70% 42%); --shadow: 0 24px 64px -20px rgb(25 45 85 / .35);
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; min-height: 100dvh; background: var(--bg); color: var(--text);
+  font: 400 15px/1.5 Inter, "Segoe UI Variable", "Segoe UI", system-ui, -apple-system, Roboto, sans-serif;
+  -webkit-font-smoothing: antialiased; }
+h1, p, ul, ol { margin: 0; }
+a { color: var(--primary); }
+:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
+.num { font-variant-numeric: tabular-nums; }
+.dim { color: var(--dim); }
+.small { font-size: 13px; }
+.top { display: flex; align-items: center; height: 64px; padding: 0 max(20px, calc((100vw - 640px) / 2));
+  border-bottom: 1px solid var(--line); }
+.brand { display: flex; align-items: center; gap: 10px; color: var(--text); text-decoration: none; font-size: 17px; }
+.page { max-width: 640px; margin: 0 auto; padding: 32px 20px; }
+.card { display: grid; gap: 16px; padding: 28px; background: var(--card); border: 1px solid var(--line);
+  border-radius: 16px; box-shadow: var(--shadow); }
+h1 { font-size: 24px; font-weight: 650; letter-spacing: -.01em; }
+.steps { display: grid; gap: 8px; padding-left: 20px; }
+.codes { display: grid; gap: 10px; padding: 0; list-style: none; }
+.codes li { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 8px 16px;
+  padding: 14px 18px; background: var(--card-2); border-radius: 12px; }
+.code { font: 650 32px/1 ui-monospace, "SF Mono", Menlo, Consolas, monospace; letter-spacing: .12em; user-select: all; }
+.problem { color: var(--bad); }
+.actions { display: flex; gap: 8px; }
+.btn { display: inline-flex; align-items: center; justify-content: center; min-height: 40px; padding: 0 18px;
+  border: 1px solid var(--line); border-radius: 999px; background: var(--card-2); font-weight: 550; font-size: 14px;
+  text-decoration: none; color: var(--text); }
+.btn.primary { background: var(--primary); border-color: transparent; color: var(--on-primary); }
+.btn.primary:hover { filter: brightness(1.1); }
+h2 { margin: 8px 0 0; font-size: 16px; font-weight: 650; }
+code { font: 500 13px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace; padding: 1px 6px; border-radius: 6px;
+  background: var(--card-2); border: 1px solid var(--line); word-break: break-all; }
+form { display: grid; gap: 12px; margin: 0; }
+form.inline { display: inline; }
+label { display: grid; gap: 6px; font-size: 14px; color: var(--dim); }
+input[type="password"], input[type="text"] { min-height: 42px; padding: 0 14px; border-radius: 12px; border: 1px solid var(--line);
+  background: var(--card-2); color: var(--text); font: inherit; }
+input:focus { outline: 2px solid var(--primary); outline-offset: 1px; }
+button.btn { font: inherit; cursor: pointer; }
+.btn.danger { color: var(--bad); }
+.notice { color: var(--primary); font-weight: 600; }
+.secret { display: block; padding: 12px 14px; border-radius: 12px; background: var(--card-2); border: 1px solid var(--line);
+  font: 500 14px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; word-break: break-all; user-select: all; }
+.settings { display: grid; gap: 6px; margin: 0; }
+.settings dt { color: var(--dim); font-size: 13px; }
+.settings dd { margin: 0 0 8px; }
+.copy { display: flex; gap: 8px; align-items: stretch; }
+.copy .secret { flex: 1; margin: 0; }
+input.secret { width: 100%; box-sizing: border-box; }
+.status { display: grid; grid-template-columns: max-content 1fr; gap: 6px 16px; margin: 0; }
+.status dt { color: var(--dim); font-size: 13px; }
+.status dd { margin: 0; }
+.apps { display: grid; gap: 10px; padding-left: 20px; margin: 0; }
+input[disabled] { opacity: .8; }

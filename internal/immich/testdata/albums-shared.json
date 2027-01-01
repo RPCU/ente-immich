@@ -1,0 +1,41 @@
+[
+  {
+    "albumName": "Trip",
+    "albumThumbnailAssetId": "00000000-0000-4000-8000-0000000003f4",
+    "albumUsers": [
+      {
+        "role": "viewer",
+        "user": {
+          "avatarColor": "primary",
+          "email": "ana@example.com",
+          "id": "00000000-0000-4000-b000-0000000003e9",
+          "name": "ana",
+          "profileChangedAt": "1970-01-01T00:00:00.000Z",
+          "profileImagePath": ""
+        }
+      }
+    ],
+    "assetCount": 1,
+    "assets": [],
+    "createdAt": "2023-11-14T22:13:20.011Z",
+    "description": "",
+    "endDate": "2024-06-01T08:00:00.000Z",
+    "hasSharedLink": false,
+    "id": "00000000-0000-4000-a000-0000000003ef",
+    "isActivityEnabled": false,
+    "lastModifiedAssetTimestamp": "2024-06-01T08:00:00.000Z",
+    "order": "desc",
+    "owner": {
+      "avatarColor": "primary",
+      "email": "bo@example.com",
+      "id": "00000000-0000-4000-b000-0000000003ea",
+      "name": "bo",
+      "profileChangedAt": "1970-01-01T00:00:00.000Z",
+      "profileImagePath": ""
+    },
+    "ownerId": "00000000-0000-4000-b000-0000000003ea",
+    "shared": true,
+    "startDate": "2024-06-01T08:00:00.000Z",
+    "updatedAt": "2023-11-14T22:13:20.011Z"
+  }
+]

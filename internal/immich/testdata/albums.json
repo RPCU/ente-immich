@@ -1,0 +1,56 @@
+[
+  {
+    "albumName": "Old",
+    "albumThumbnailAssetId": "00000000-0000-4000-8000-0000000003f2",
+    "albumUsers": [],
+    "assetCount": 1,
+    "assets": [],
+    "createdAt": "2023-11-14T22:13:20.009Z",
+    "description": "",
+    "endDate": "2024-05-02T12:00:00.000Z",
+    "hasSharedLink": false,
+    "id": "00000000-0000-4000-a000-0000000003ec",
+    "isActivityEnabled": false,
+    "lastModifiedAssetTimestamp": "2024-05-02T12:00:00.000Z",
+    "order": "desc",
+    "owner": {
+      "avatarColor": "primary",
+      "email": "ana@example.com",
+      "id": "00000000-0000-4000-b000-0000000003e9",
+      "name": "ana",
+      "profileChangedAt": "1970-01-01T00:00:00.000Z",
+      "profileImagePath": ""
+    },
+    "ownerId": "00000000-0000-4000-b000-0000000003e9",
+    "shared": false,
+    "startDate": "2024-05-02T12:00:00.000Z",
+    "updatedAt": "2023-11-14T22:13:20.009Z"
+  },
+  {
+    "albumName": "Camera",
+    "albumThumbnailAssetId": "00000000-0000-4000-8000-0000000003f1",
+    "albumUsers": [],
+    "assetCount": 2,
+    "assets": [],
+    "createdAt": "2023-11-14T22:13:20.008Z",
+    "description": "",
+    "endDate": "2024-05-03T12:00:00.000Z",
+    "hasSharedLink": false,
+    "id": "00000000-0000-4000-a000-0000000003eb",
+    "isActivityEnabled": false,
+    "lastModifiedAssetTimestamp": "2024-05-03T12:00:00.000Z",
+    "order": "desc",
+    "owner": {
+      "avatarColor": "primary",
+      "email": "ana@example.com",
+      "id": "00000000-0000-4000-b000-0000000003e9",
+      "name": "ana",
+      "profileChangedAt": "1970-01-01T00:00:00.000Z",
+      "profileImagePath": ""
+    },
+    "ownerId": "00000000-0000-4000-b000-0000000003e9",
+    "shared": false,
+    "startDate": "2024-05-01T12:00:00.000Z",
+    "updatedAt": "2023-11-14T22:13:20.008Z"
+  }
+]

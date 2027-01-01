@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="color-scheme" content="dark light">
+    <meta name="robots" content="noindex">
+    <title>{{.Title}} · RPCU Photos</title>
+    <link rel="icon" href="/static/favicon.png">
+    <link rel="apple-touch-icon" href="/static/app-icon.png">
+    <link rel="stylesheet" href="/static/app.css">
+    <script src="/static/copy.js" defer></script>
+  </head>
+  <body>
+    <header class="top">
+      <a class="brand" href="/"><img src="/static/logo.png" alt="" width="32" height="32"><span>RPCU <b>Photos</b></span></a>
+    </header>
+    <main class="page">
+      <section class="card">
+        <h1>{{.Title}}</h1>
+{{- if not .Email}}
+  {{- if .Problem}}
+        <p class="problem" role="alert">{{.Problem}}</p>
+  {{- else}}
+        <p>Use your Ente photos in <b>Dawarich</b>, <b>TREK</b> and other apps that work with Immich. Connect your Ente account once, then give those apps the address and key shown here.</p>
+        <p class="dim small">While connected, the bridge can read your photos (and albums shared with you) to answer those apps, read-only: it never changes anything in Ente. You can disconnect at any time.</p>
+  {{- end}}
+        <p class="actions"><a class="btn primary" href="/login">Sign in with RPCU</a></p>
+{{- else}}
+  {{- if .Notice}}
+        <p class="notice" role="status">{{.Notice}}</p>
+  {{- end}}
+  {{- if .Problem}}
+        <p class="problem" role="alert">{{.Problem}}</p>
+  {{- end}}
+
+  {{- if .APIKey}}
+        <h2>Your API key</h2>
+        <div class="copy"><input class="secret" id="api-key" type="text" value="{{.APIKey}}" readonly aria-label="API key"><button class="btn" type="button" data-copy="api-key">Copy</button></div>
+        <p class="dim small">Shown only now: copy it into your apps. If you lose it, make a new one.</p>
+  {{- end}}
+
+  {{- if and .Linked (not .Broken)}}
+        {{- if not .APIKey}}
+        <dl class="status">
+          <dt>Ente account</dt><dd>{{.Email}}</dd>
+          <dt>Connected since</dt><dd>{{date .Since}}</dd>
+          <dt>Photos</dt><dd>{{if .Synced}}{{.Photos}} (read {{date .LastSync}}){{else}}read on first use{{end}}</dd>
+          <dt>API key</dt><dd>{{if .HasKey}}made (shown only once){{else}}none: make one below{{end}}</dd>
+        </dl>
+        {{- end}}
+        <h2>In your apps</h2>
+        <dl class="settings">
+          <dt>From apps outside RPCU (TREK, photo frames…)</dt>
+          <dd class="copy"><span class="secret" id="public-url">{{.PublicURL}}</span><button class="btn" type="button" data-copy="public-url">Copy</button></dd>
+          <dt>Dawarich (inside RPCU)</dt>
+          <dd class="copy"><span class="secret" id="internal-url">{{.InternalURL}}</span><button class="btn" type="button" data-copy="internal-url">Copy</button></dd>
+        </dl>
+        <ul class="apps">
+          <li><b>Dawarich</b>: Settings → Integrations → Immich: the Dawarich address above as Immich URL, and your API key.</li>
+          <li><b>TREK</b>: Settings → Photo providers → Immich: the outside address as Immich URL, and your API key.</li>
+          <li><b>Other Immich apps</b>: the address as server URL and the key as API key. Everything is read-only.</li>
+        </ul>
+        <div class="actions">
+          <form class="inline" method="post" action="/key"><input type="hidden" name="csrf" value="{{.CSRF}}"><button class="btn" type="submit">New key</button></form>
+          <form class="inline" method="post" action="/unlink"><input type="hidden" name="csrf" value="{{.CSRF}}"><button class="btn danger" type="submit">Disconnect</button></form>
+        </div>
+  {{- else if .NeedCode}}
+        <h2>Two-factor code</h2>
+        <form method="post" action="/link/code">
+          <input type="hidden" name="csrf" value="{{.CSRF}}">
+          <label>Code from your authenticator app
+            <input type="text" name="code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" required autofocus>
+          </label>
+          <div class="actions"><button class="btn primary" type="submit">Connect</button></div>
+        </form>
+        <form method="post" action="/link/cancel"><input type="hidden" name="csrf" value="{{.CSRF}}"><button class="btn" type="submit">Start over</button></form>
+  {{- else}}
+        {{- if .Broken}}
+        <p class="problem">Ente no longer accepts the bridge's connection (your password changed, or the session was ended in Ente). Connect again: your apps keep their key.</p>
+        {{- end}}
+        <form method="post" action="/link">
+          <input type="hidden" name="csrf" value="{{.CSRF}}">
+          <label>Ente account
+            <input type="text" value="{{.Email}}" disabled>
+          </label>
+          <label>Ente master password
+            <input type="password" name="password" autocomplete="current-password" required autofocus>
+          </label>
+          <p class="dim small">Used once to connect, never stored. It's your RPCU account's email: nobody can connect someone else's account.</p>
+          <div class="actions"><button class="btn primary" type="submit">Connect</button></div>
+        </form>
+  {{- end}}
+{{- end}}
+      </section>
+    </main>
+  </body>
+</html>

@@ -1,0 +1,532 @@
+// Package server serves the setup page: sign in with RPCU, connect your
+// Ente account with its master password, get an API key for Immich apps.
+// It never serves /api: that is the other port's.
+package server
+
+import (
+	"context"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/rand"
+	"crypto/subtle"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"html/template"
+	"io/fs"
+	"log/slog"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/RPCU/ente-immich/internal/auth"
+	"github.com/RPCU/ente-immich/internal/config"
+	"github.com/RPCU/ente-immich/internal/ente"
+	"github.com/RPCU/ente-immich/internal/library"
+	"github.com/RPCU/ente-immich/internal/store"
+	"github.com/RPCU/ente-immich/web"
+)
+
+const (
+	sessionCookie = "__Host-ente-immich"
+	sessionTTL    = 30 * time.Minute
+	// At most linkAttempts password or code tries per person per linkWindow.
+	linkAttempts = 5
+	linkWindow   = 15 * time.Minute
+	// pendingTTL is how long a login waits for its two-factor code.
+	pendingTTL = 5 * time.Minute
+)
+
+// Authenticator signs people in. *auth.Auth is the real one.
+type Authenticator interface {
+	Login(w http.ResponseWriter, r *http.Request, next string, selectAccount bool) error
+	Callback(w http.ResponseWriter, r *http.Request) (auth.Identity, error)
+}
+
+// Linker logs in to and out of Ente. *ente.Client is the real one.
+type Linker interface {
+	Login(ctx context.Context, email, password string) (ente.Secrets, *ente.Pending, error)
+	CompleteTOTP(ctx context.Context, p *ente.Pending, code string) (ente.Secrets, error)
+	Logout(ctx context.Context, s ente.Secrets) error
+}
+
+// Server is the setup page.
+type Server struct {
+	cfg    config.Config
+	log    *slog.Logger
+	auth   Authenticator
+	linker Linker
+	store  store.Store
+	libs   *library.Registry
+	tmpl   *template.Template
+	aead   cipher.AEAD
+	now    func() time.Time
+
+	// argon is one login at a time: Ente's key derivation can take 1 GB.
+	argon    chan struct{}
+	mu       sync.Mutex
+	attempts map[string][]time.Time
+	pending  map[string]pending
+}
+
+// pending is a login waiting for its two-factor code, in memory only.
+type pending struct {
+	login   *ente.Pending
+	expires time.Time
+}
+
+// New makes the page. Sessions are sealed with a random in-memory key: a
+// restart only asks people to sign in again.
+func New(cfg config.Config, log *slog.Logger, a Authenticator, l Linker, s store.Store, libs *library.Registry) (*Server, error) {
+	tmpl, err := template.New("").Funcs(template.FuncMap{"date": func(t time.Time) string {
+		if t.IsZero() {
+			return ""
+		}
+		return t.UTC().Format("2 January 2006, 15:04 UTC")
+	}}).ParseFS(web.FS, "templates/*.html")
+	if err != nil {
+		return nil, err
+	}
+	key := make([]byte, 32)
+	if _, err := rand.Read(key); err != nil {
+		return nil, err
+	}
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return nil, err
+	}
+	aead, err := cipher.NewGCMWithRandomNonce(block)
+	if err != nil {
+		return nil, err
+	}
+	return &Server{
+		cfg: cfg, log: log, auth: a, linker: l, store: s, libs: libs, tmpl: tmpl, aead: aead, now: time.Now,
+		argon: make(chan struct{}, 1), attempts: map[string][]time.Time{}, pending: map[string]pending{},
+	}, nil
+}
+
+// Handler routes the requests.
+func (s *Server) Handler() http.Handler {
+	static, err := fs.Sub(web.FS, "static")
+	if err != nil {
+		panic(err)
+	}
+	mux := http.NewServeMux()
+	mux.Handle("GET /static/", http.StripPrefix("/static/", http.FileServerFS(static)))
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
+	mux.HandleFunc("GET /{$}", s.home)
+	mux.HandleFunc("GET /login", s.login)
+	mux.HandleFunc("GET /callback", s.callback)
+	mux.HandleFunc("POST /link", s.withSession(s.link))
+	mux.HandleFunc("POST /link/code", s.withSession(s.linkCode))
+	mux.HandleFunc("POST /link/cancel", s.withSession(s.linkCancel))
+	mux.HandleFunc("POST /key", s.withSession(s.newKey))
+	mux.HandleFunc("POST /unlink", s.withSession(s.unlink))
+	// The API lives on the other port only.
+	mux.HandleFunc("/api/", http.NotFound)
+	return headers(mux)
+}
+
+// headers applies to every answer: nothing is cached (keys are secrets),
+// nothing runs but our own files, and the page can't be framed.
+func headers(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h := w.Header()
+		h.Set("Cache-Control", "no-store")
+		h.Set("Content-Security-Policy",
+			"default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
+		h.Set("Referrer-Policy", "no-referrer")
+		h.Set("X-Content-Type-Options", "nosniff")
+		h.Set("X-Frame-Options", "DENY")
+		h.Set("Cross-Origin-Opener-Policy", "same-origin")
+		h.Set("Cross-Origin-Resource-Policy", "same-origin")
+		h.Set("Strict-Transport-Security", "max-age=31536000")
+		next.ServeHTTP(w, r)
+	})
+}
+
+type session struct {
+	Subject string    `json:"sub"`
+	Email   string    `json:"email"`
+	CSRF    string    `json:"csrf"`
+	Expires time.Time `json:"exp"`
+}
+
+func (s *Server) setSession(w http.ResponseWriter, sess session) error {
+	b, err := json.Marshal(sess)
+	if err != nil {
+		return err
+	}
+	// Lax: the cookie must come along on the redirect back from the sign-in.
+	// Every form also carries the session's CSRF token.
+	http.SetCookie(w, &http.Cookie{
+		Name: sessionCookie, Value: base64.RawURLEncoding.EncodeToString(s.aead.Seal(nil, nil, b, []byte(sessionCookie))),
+		Path: "/", MaxAge: int(sessionTTL.Seconds()), Secure: true, HttpOnly: true, SameSite: http.SameSiteLaxMode,
+	})
+	return nil
+}
+
+func (s *Server) getSession(r *http.Request) (session, bool) {
+	var sess session
+	c, err := r.Cookie(sessionCookie)
+	if err != nil {
+		return sess, false
+	}
+	b, err := base64.RawURLEncoding.DecodeString(c.Value)
+	if err != nil {
+		return sess, false
+	}
+	b, err = s.aead.Open(nil, nil, b, []byte(sessionCookie))
+	if err != nil || json.Unmarshal(b, &sess) != nil {
+		return sess, false
+	}
+	return sess, s.now().Before(sess.Expires) && sess.Subject != "" && sess.Email != "" && sess.CSRF != ""
+}
+
+type sessionHandler func(w http.ResponseWriter, r *http.Request, sess session)
+
+// withSession requires a signed-in person and the form's CSRF token.
+func (s *Server) withSession(next sessionHandler) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		sess, ok := s.getSession(r)
+		if !ok {
+			s.render(w, http.StatusUnauthorized, page{Title: "Signed out", Problem: "Your session ended. Sign in again."})
+			return
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, 1<<12)
+		if err := r.ParseForm(); err != nil || subtle.ConstantTimeCompare([]byte(r.PostForm.Get("csrf")), []byte(sess.CSRF)) != 1 {
+			s.render(w, http.StatusForbidden, page{Title: "Refused", Problem: "This form is out of date. Reload the page and try again."})
+			return
+		}
+		next(w, r, sess)
+	}
+}
+
+// page is everything the template shows.
+type page struct {
+	Title    string
+	Email    string
+	CSRF     string
+	Problem  string
+	Notice   string
+	Linked   bool
+	Broken   bool
+	HasKey   bool
+	NeedCode bool
+	APIKey   string
+	// Since, LastSync and Photos describe a link.
+	Since    time.Time
+	LastSync time.Time
+	Photos   int
+	Synced   bool
+	// PublicURL is for apps outside RPCU (TREK…), InternalURL for Dawarich.
+	PublicURL   string
+	InternalURL string
+}
+
+func (s *Server) render(w http.ResponseWriter, status int, p page) {
+	if p.Title == "" {
+		p.Title = "Ente photos in other apps"
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.WriteHeader(status)
+	if err := s.tmpl.ExecuteTemplate(w, "page.html", p); err != nil {
+		s.log.Warn("render", "error", err)
+	}
+}
+
+func (s *Server) home(w http.ResponseWriter, r *http.Request) {
+	sess, ok := s.getSession(r)
+	if !ok {
+		s.render(w, http.StatusOK, page{})
+		return
+	}
+	s.show(w, r, sess, page{})
+}
+
+// show renders the signed-in page with what the store knows, plus extra
+// (key, notice, problem).
+func (s *Server) show(w http.ResponseWriter, r *http.Request, sess session, extra page) {
+	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	defer cancel()
+	link, err := s.store.Get(ctx, sess.Subject)
+	if err != nil {
+		s.log.Warn("reading links", "error", err)
+		s.render(w, http.StatusServiceUnavailable, page{Title: "Unavailable", Problem: "The bridge's database can't be reached. Try again in a minute."})
+		return
+	}
+	p := extra
+	p.Email, p.CSRF, p.PublicURL, p.InternalURL = sess.Email, sess.CSRF, s.cfg.PublicURL, s.cfg.ImmichURL
+	if link != nil {
+		p.Linked, p.Broken, p.HasKey, p.Since = true, link.Broken, link.HasKey, link.Created
+		if lib := s.libs.Peek(sess.Subject); lib != nil {
+			st := lib.Stats()
+			p.Synced, p.Photos, p.LastSync = !st.LastSync.IsZero(), st.Photos, st.LastSync
+		}
+	}
+	p.NeedCode = s.hasPending(sess.Subject)
+	status := http.StatusOK
+	if p.Problem != "" {
+		status = http.StatusBadRequest
+	}
+	s.render(w, status, p)
+}
+
+func (s *Server) login(w http.ResponseWriter, r *http.Request) {
+	if err := s.auth.Login(w, r, "", false); err != nil {
+		s.log.Warn("login", "error", err)
+		s.render(w, http.StatusBadGateway, page{Title: "Sign-in unavailable", Problem: "The RPCU sign-in can't be reached right now. Try again in a minute."})
+	}
+}
+
+func (s *Server) callback(w http.ResponseWriter, r *http.Request) {
+	id, err := s.auth.Callback(w, r)
+	switch {
+	case errors.Is(err, auth.ErrNotVerified):
+		s.log.Warn("refused: email not verified", "sub", id.Subject)
+		s.render(w, http.StatusForbidden, page{
+			Title:   "Email not verified",
+			Problem: "Your RPCU account's email address is not verified, so it can't be matched to an Ente account. Verify it, then try again.",
+		})
+		return
+	case err != nil:
+		s.log.Warn("sign-in failed", "error", err)
+		s.render(w, http.StatusBadRequest, page{Title: "Sign-in failed", Problem: "The sign-in did not go through (it may have expired). Start again."})
+		return
+	}
+	sess := session{Subject: id.Subject, Email: normalize(id.Email), CSRF: rand.Text(), Expires: s.now().Add(sessionTTL)}
+	if err := s.setSession(w, sess); err != nil {
+		s.render(w, http.StatusInternalServerError, page{Title: "Something broke", Problem: "Something went wrong on our side."})
+		return
+	}
+	// Always home: nothing from the request picks where to go.
+	http.Redirect(w, r, "/", http.StatusSeeOther)
+}
+
+// normalize is how Ente stores emails: trimmed, lower case.
+func normalize(email string) string { return strings.ToLower(strings.TrimSpace(email)) }
+
+// allow counts a link attempt and says whether the person may try now.
+func (s *Server) allow(subject string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := s.now()
+	recent := s.attempts[subject][:0]
+	for _, t := range s.attempts[subject] {
+		if now.Sub(t) < linkWindow {
+			recent = append(recent, t)
+		}
+	}
+	if len(recent) >= linkAttempts {
+		s.attempts[subject] = recent
+		return false
+	}
+	s.attempts[subject] = append(recent, now)
+	return true
+}
+
+// setPending keeps a login waiting for its code (nil drops it), wiping the
+// key of the one it replaces and of any that expired.
+func (s *Server) setPending(subject string, p *ente.Pending) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := s.now()
+	for sub, old := range s.pending {
+		if sub == subject || now.After(old.expires) {
+			old.login.Wipe()
+			delete(s.pending, sub)
+		}
+	}
+	if p != nil {
+		s.pending[subject] = pending{login: p, expires: now.Add(pendingTTL)}
+	}
+}
+
+func (s *Server) getPending(subject string) *ente.Pending {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	p, ok := s.pending[subject]
+	if !ok || s.now().After(p.expires) {
+		return nil
+	}
+	return p.login
+}
+
+func (s *Server) hasPending(subject string) bool { return s.getPending(subject) != nil }
+
+// The answers to failed connections, in plain words.
+var linkProblems = map[error]string{
+	ente.ErrNoAccount:     "No Ente account uses this email. Create your account on photos.rpcu.io first, signing in with the same RPCU account.",
+	ente.ErrWrongPassword: "That master password is wrong.",
+	ente.ErrEmailMFA:      "Your Ente account confirms every login by email, which the bridge can't do. Turn that off in Ente's settings (or use an authenticator app instead), then connect.",
+	ente.ErrPasskey:       "Your Ente account uses a passkey as second factor, which the bridge can't use. Add an authenticator app in Ente's settings, then connect.",
+	ente.ErrWrongTOTP:     "That code is wrong or expired. Enter the current code from your authenticator app.",
+}
+
+// throttled starts a login attempt: the rate limit and one key derivation
+// at a time. It returns a context and a release function, or a nil context
+// (the answer is written).
+func (s *Server) throttled(w http.ResponseWriter, r *http.Request, sess session) (context.Context, func()) {
+	if !s.allow(sess.Subject) {
+		s.show(w, r, sess, page{Problem: "Too many attempts. Wait 15 minutes, then try again."})
+		return nil, nil
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Minute)
+	select {
+	case s.argon <- struct{}{}:
+	case <-ctx.Done():
+		cancel()
+		s.show(w, r, sess, page{Problem: "The bridge is busy. Try again in a minute."})
+		return nil, nil
+	}
+	return ctx, func() { <-s.argon; cancel() }
+}
+
+func (s *Server) link(w http.ResponseWriter, r *http.Request, sess session) {
+	password := r.PostForm.Get("password")
+	if password == "" {
+		s.show(w, r, sess, page{Problem: "Enter your Ente master password."})
+		return
+	}
+	ctx, release := s.throttled(w, r, sess)
+	if ctx == nil {
+		return
+	}
+	defer release()
+	s.setPending(sess.Subject, nil)
+	// Always the verified RPCU email: nobody can connect someone else's account.
+	secrets, p, err := s.linker.Login(ctx, sess.Email, password)
+	if errors.Is(err, ente.ErrNeedTOTP) && p != nil {
+		s.setPending(sess.Subject, p)
+		s.show(w, r, sess, page{})
+		return
+	}
+	s.finish(ctx, w, r, sess, secrets, err)
+}
+
+func (s *Server) linkCode(w http.ResponseWriter, r *http.Request, sess session) {
+	p := s.getPending(sess.Subject)
+	if p == nil {
+		s.show(w, r, sess, page{Problem: "The code step expired. Enter your master password again."})
+		return
+	}
+	code := strings.TrimSpace(r.PostForm.Get("code"))
+	if len(code) != 6 || strings.Trim(code, "0123456789") != "" {
+		s.show(w, r, sess, page{Problem: "Enter the 6-digit code from your authenticator app."})
+		return
+	}
+	ctx, release := s.throttled(w, r, sess)
+	if ctx == nil {
+		return
+	}
+	defer release()
+	secrets, err := s.linker.CompleteTOTP(ctx, p, code)
+	if !errors.Is(err, ente.ErrWrongTOTP) {
+		s.setPending(sess.Subject, nil)
+	}
+	s.finish(ctx, w, r, sess, secrets, err)
+}
+
+func (s *Server) linkCancel(w http.ResponseWriter, r *http.Request, sess session) {
+	s.setPending(sess.Subject, nil)
+	s.show(w, r, sess, page{})
+}
+
+// finish saves a successful connection (with a new key) or explains why it
+// failed.
+func (s *Server) finish(ctx context.Context, w http.ResponseWriter, r *http.Request, sess session, secrets ente.Secrets, err error) {
+	if err != nil {
+		for known, text := range linkProblems {
+			if errors.Is(err, known) {
+				s.log.Info("link refused", "sub", sess.Subject, "reason", known.Error())
+				s.show(w, r, sess, page{Problem: text})
+				return
+			}
+		}
+		s.log.Warn("link failed", "sub", sess.Subject, "error", err)
+		s.show(w, r, sess, page{Problem: "Ente can't be reached right now. Try again in a minute."})
+		return
+	}
+	old, err := s.store.Get(ctx, sess.Subject)
+	// Reconnecting keeps the key the apps already have.
+	var key string
+	if err == nil && old != nil && old.HasKey {
+		err = s.store.Relink(ctx, sess.Subject, sess.Email, secrets)
+	} else if err == nil {
+		key = store.NewKey()
+		err = s.store.Save(ctx, sess.Subject, sess.Email, secrets, key)
+	}
+	if err != nil {
+		s.log.Warn("saving link", "error", err)
+		s.logout(ctx, sess.Subject, secrets)
+		s.show(w, r, sess, page{Problem: "The connection could not be saved. Try again in a minute."})
+		return
+	}
+	s.libs.Forget(sess.Subject)
+	if old != nil {
+		s.logout(ctx, sess.Subject, old.Secrets)
+	}
+	// Start reading the library now, so the first app request is quick.
+	lib := s.libs.Get(sess.Subject, secrets)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+		defer cancel()
+		if err := lib.Fresh(ctx); err != nil {
+			s.log.Warn("first sync failed", "sub", sess.Subject, "error", err)
+		}
+	}()
+	s.log.Info("linked", "sub", sess.Subject)
+	notice := "Your Ente account is connected."
+	if key == "" {
+		notice = "Your Ente account is connected again: your apps keep working with their key."
+	}
+	s.show(w, r, sess, page{APIKey: key, Notice: notice})
+}
+
+func (s *Server) newKey(w http.ResponseWriter, r *http.Request, sess session) {
+	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	defer cancel()
+	link, err := s.store.Get(ctx, sess.Subject)
+	if err != nil || link == nil {
+		s.show(w, r, sess, page{Problem: "Connect your Ente account first."})
+		return
+	}
+	key := store.NewKey()
+	if err := s.store.SetKey(ctx, sess.Subject, key); err != nil {
+		s.log.Warn("new key", "error", err)
+		s.show(w, r, sess, page{Problem: "A new key could not be saved. Try again in a minute."})
+		return
+	}
+	s.log.Info("new api key", "sub", sess.Subject)
+	s.show(w, r, sess, page{APIKey: key, Notice: "New API key made: the old one stopped working. Put the new one in your apps."})
+}
+
+func (s *Server) unlink(w http.ResponseWriter, r *http.Request, sess session) {
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
+	link, err := s.store.Get(ctx, sess.Subject)
+	if err == nil {
+		err = s.store.Delete(ctx, sess.Subject)
+	}
+	if err != nil {
+		s.log.Warn("unlink", "error", err)
+		s.show(w, r, sess, page{Problem: "The connection could not be removed. Try again in a minute."})
+		return
+	}
+	s.libs.Forget(sess.Subject)
+	s.setPending(sess.Subject, nil)
+	if link != nil {
+		s.logout(ctx, sess.Subject, link.Secrets)
+	}
+	s.log.Info("unlinked", "sub", sess.Subject)
+	s.show(w, r, sess, page{Notice: "Disconnected: the bridge ended its Ente session and forgot your keys and API key."})
+}
+
+// logout ends a link's Ente session; a failure only leaves a session that
+// the person can end from Ente's settings.
+func (s *Server) logout(ctx context.Context, subject string, secrets ente.Secrets) {
+	if err := s.linker.Logout(ctx, secrets); err != nil {
+		s.log.Warn("ente logout failed", "sub", subject, "error", err)
+	}
+}

@@ -1,0 +1,93 @@
+package config
+
+import (
+	"strings"
+	"testing"
+)
+
+func env(m map[string]string) func(string) string { return func(k string) string { return m[k] } }
+
+const sealKey = "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=" // 32 bytes
+
+func TestLoad(t *testing.T) {
+	c, err := Load(env(map[string]string{
+		"ENTE_IMMICH_PUBLIC_URL":         "https://photos-link.rpcu.io/",
+		"ENTE_IMMICH_OIDC_CLIENT_ID":     "id",
+		"ENTE_IMMICH_OIDC_CLIENT_SECRET": "secret",
+		"ENTE_IMMICH_DATABASE_URL":       "postgres://x",
+		"ENTE_IMMICH_SEAL_KEY":           sealKey,
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Issuer != DefaultIssuer || c.PublicURL != "https://photos-link.rpcu.io" || c.Port != "8080" || c.APIPort != "8081" ||
+		c.EnteAPI != DefaultEnteAPI || c.ImmichURL != DefaultImmichURL || len(c.SealKey) != 32 ||
+		len(c.StorageHosts) != 1 || c.StorageHosts[0] != "photos-s3.rpcu.io" {
+		t.Errorf("%+v", c)
+	}
+}
+
+func TestLoadReportsEverythingWithoutValues(t *testing.T) {
+	_, err := Load(env(map[string]string{
+		"ENTE_IMMICH_PUBLIC_URL":   "http://insecure.example",
+		"ENTE_IMMICH_SEAL_KEY":     "c2hvcnQ=",
+		"ENTE_IMMICH_DATABASE_URL": "postgres://user:hunter2@db",
+		"ENTE_IMMICH_ENTE_API":     "ftp://museum",
+		"ENTE_IMMICH_API_PORT":     "8080",
+	}))
+	if err == nil {
+		t.Fatal("accepted")
+	}
+	msg := err.Error()
+	for _, want := range []string{"OIDC_CLIENT_ID", "OIDC_CLIENT_SECRET", "PUBLIC_URL must be", "SEAL_KEY must be 32 bytes", "ENTE_API must be", "must differ"} {
+		if !strings.Contains(msg, want) {
+			t.Errorf("missing %q in %q", want, msg)
+		}
+	}
+	for _, secret := range []string{"hunter2", "c2hvcnQ="} {
+		if strings.Contains(msg, secret) {
+			t.Errorf("the error quotes a value: %q", msg)
+		}
+	}
+}
+
+func TestLoadRejectsBadPorts(t *testing.T) {
+	_, err := Load(env(map[string]string{"ENTE_IMMICH_LISTEN_PORT": "http", "ENTE_IMMICH_API_PORT": "70000"}))
+	if err == nil || !strings.Contains(err.Error(), "LISTEN_PORT must be a port") || !strings.Contains(err.Error(), "API_PORT must be a port") {
+		t.Errorf("got %v", err)
+	}
+}
+
+func TestLoadRefusesMissingOrShortSealKey(t *testing.T) {
+	base := map[string]string{
+		"ENTE_IMMICH_PUBLIC_URL": "https://x.example", "ENTE_IMMICH_OIDC_CLIENT_ID": "id",
+		"ENTE_IMMICH_OIDC_CLIENT_SECRET": "s", "ENTE_IMMICH_DATABASE_URL": "postgres://x",
+	}
+	for key, want := range map[string]string{"": "SEAL_KEY is required", "c2hvcnQ=": "SEAL_KEY must be 32 bytes", "%%%": "not standard base64"} {
+		m := map[string]string{"ENTE_IMMICH_SEAL_KEY": key}
+		for k, v := range base {
+			m[k] = v
+		}
+		if _, err := Load(env(m)); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("seal key %q: got %v", key, err)
+		}
+	}
+}
+
+func TestLoadStorageHosts(t *testing.T) {
+	m := map[string]string{
+		"ENTE_IMMICH_PUBLIC_URL": "https://x.example", "ENTE_IMMICH_OIDC_CLIENT_ID": "id", "ENTE_IMMICH_SEAL_KEY": sealKey,
+		"ENTE_IMMICH_OIDC_CLIENT_SECRET": "s", "ENTE_IMMICH_DATABASE_URL": "postgres://x",
+		"ENTE_IMMICH_STORAGE_HOSTS": " S3.Example , s3.example:8443 ",
+	}
+	c, err := Load(env(m))
+	if err != nil || len(c.StorageHosts) != 2 || c.StorageHosts[0] != "s3.example" || c.StorageHosts[1] != "s3.example:8443" {
+		t.Fatalf("%v %v", c.StorageHosts, err)
+	}
+	for _, bad := range []string{"https://s3.example", "s3.example/path", "user@s3.example", ","} {
+		m["ENTE_IMMICH_STORAGE_HOSTS"] = bad
+		if _, err := Load(env(m)); err == nil || !strings.Contains(err.Error(), "STORAGE_HOSTS") {
+			t.Errorf("%q accepted: %v", bad, err)
+		}
+	}
+}

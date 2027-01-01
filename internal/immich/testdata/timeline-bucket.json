@@ -1,0 +1,70 @@
+{
+  "city": [
+    null,
+    null
+  ],
+  "country": [
+    null,
+    null
+  ],
+  "duration": [
+    "0:00:12.000000",
+    null
+  ],
+  "fileCreatedAt": [
+    "2024-05-03T12:00:00.000Z",
+    "2024-05-01T12:00:00.000Z"
+  ],
+  "id": [
+    "00000000-0000-4000-8000-0000000003f1",
+    "00000000-0000-4000-8000-0000000003f0"
+  ],
+  "isFavorite": [
+    false,
+    true
+  ],
+  "isImage": [
+    false,
+    true
+  ],
+  "isTrashed": [
+    false,
+    false
+  ],
+  "latitude": [
+    null,
+    48.8566
+  ],
+  "livePhotoVideoId": [
+    null,
+    null
+  ],
+  "localOffsetHours": [
+    0,
+    2
+  ],
+  "longitude": [
+    null,
+    2.3522
+  ],
+  "ownerId": [
+    "00000000-0000-4000-b000-0000000003e9",
+    "00000000-0000-4000-b000-0000000003e9"
+  ],
+  "projectionType": [
+    null,
+    null
+  ],
+  "ratio": [
+    1,
+    1.333
+  ],
+  "thumbhash": [
+    null,
+    null
+  ],
+  "visibility": [
+    "timeline",
+    "timeline"
+  ]
+}

@@ -1,0 +1,286 @@
+package library
+
+import (
+	"archive/zip"
+	"bytes"
+	"context"
+	"crypto/rand"
+	"errors"
+	"io"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/RPCU/ente-immich/internal/ente"
+	"github.com/RPCU/ente-immich/internal/entecrypto"
+	"github.com/RPCU/ente-immich/internal/fakemuseum"
+)
+
+func ptr[T any](v T) *T { return &v }
+
+type fixture struct {
+	m     *fakemuseum.Museum
+	ana   *fakemuseum.Account
+	lib   *Library
+	reg   *Registry
+	clock time.Time
+	ids   map[string]int64
+}
+
+func day(d int) time.Time { return time.Date(2024, 5, d, 12, 0, 0, 0, time.UTC) }
+
+// setup: ana's camera roll, an archived album, a hidden collection, her
+// favorites, and an album bo shares with her.
+func setup(t *testing.T) *fixture {
+	t.Helper()
+	m := fakemuseum.New()
+	t.Cleanup(m.Close)
+	f := &fixture{m: m, ana: m.AddAccount("ana@example.com", "pw"), ids: map[string]int64{}, clock: day(20)}
+	bo := m.AddAccount("bo@example.com", "pw")
+	camera := m.AddCollection(f.ana, "Camera", fakemuseum.CollectionOptions{})
+	archived := m.AddCollection(f.ana, "Old", fakemuseum.CollectionOptions{Archived: true})
+	hidden := m.AddCollection(f.ana, ".hidden", fakemuseum.CollectionOptions{Hidden: true})
+	favorites := m.AddCollection(f.ana, "Favorites", fakemuseum.CollectionOptions{Type: ente.TypeFavorites})
+	trip := m.AddCollection(bo, "Trip", fakemuseum.CollectionOptions{})
+	m.Share(trip, f.ana)
+	f.ids["a"] = m.AddFile(camera, fakemuseum.FileSpec{Name: "a.jpg", Taken: day(1), Lat: ptr(48.8), Lng: ptr(2.3)})
+	f.ids["b"] = m.AddFile(camera, fakemuseum.FileSpec{Name: "b.mov", Taken: day(3), Video: true})
+	f.ids["c"] = m.AddFile(archived, fakemuseum.FileSpec{Name: "c.jpg", Taken: day(2)})
+	f.ids["h"] = m.AddFile(hidden, fakemuseum.FileSpec{Name: "h.jpg", Taken: day(4)})
+	f.ids["x"] = m.AddFile(camera, fakemuseum.FileSpec{Name: "x.jpg", Taken: day(5), Private: map[string]any{"visibility": 1}})
+	f.ids["bo"] = m.AddFile(trip, fakemuseum.FileSpec{Name: "bo.jpg", Taken: day(6)})
+	m.AddTo(favorites, f.ids["a"])
+	m.AddTo(archived, f.ids["a"]) // in Camera too: not archived, listed once
+	c := m.Client()
+	s, _, err := c.Login(context.Background(), "ana@example.com", "pw")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.reg = NewRegistry(c)
+	f.reg.now = func() time.Time { return f.clock }
+	f.lib = f.reg.Get("sub-ana", s)
+	if err := f.lib.Fresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	return f
+}
+
+func names(items []Item) string {
+	var out []string
+	for _, it := range items {
+		out = append(out, it.Name)
+	}
+	return strings.Join(out, ",")
+}
+
+func TestSearch(t *testing.T) {
+	f := setup(t)
+	for _, tc := range []struct {
+		name string
+		q    Query
+		want string
+	}{
+		{"own timeline, deduplicated, no hidden, no shared", Query{}, "a.jpg,c.jpg,b.mov,x.jpg"},
+		{"newest first", Query{Desc: true}, "x.jpg,b.mov,c.jpg,a.jpg"},
+		{"not archived", Query{Archived: ptr(false)}, "a.jpg,b.mov"},
+		{"archived (file or all its albums)", Query{Archived: ptr(true)}, "c.jpg,x.jpg"},
+		{"date range, both ends included", Query{After: day(2), Before: day(3)}, "c.jpg,b.mov"},
+		{"favorites", Query{Favorite: ptr(true)}, "a.jpg"},
+		{"videos", Query{Video: ptr(true)}, "b.mov"},
+		{"images", Query{Video: ptr(false), Archived: ptr(false)}, "a.jpg"},
+		{"file name", Query{Name: "X.J"}, "x.jpg"},
+		{"one id", Query{ID: f.ids["b"]}, "b.mov"},
+		{"located", Query{Located: true}, "a.jpg"},
+		{"hidden id", Query{ID: f.ids["h"]}, ""},
+	} {
+		if got := names(f.lib.Search(tc.q)); got != tc.want {
+			t.Errorf("%s: got %q, want %q", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestAlbums(t *testing.T) {
+	f := setup(t)
+	own := f.lib.Albums(false)
+	var got []string
+	for _, a := range own {
+		got = append(got, a.Name)
+	}
+	if strings.Join(got, ",") != "Old,Camera" {
+		t.Errorf("own albums (no favorites, no hidden, newest change first): %v", got)
+	}
+	shared := f.lib.Albums(true)
+	if len(shared) != 1 || shared[0].Name != "Trip" || !shared[0].Shared || shared[0].Count != 1 || shared[0].Cover != f.ids["bo"] {
+		t.Fatalf("shared: %+v", shared)
+	}
+	info, items, err := f.lib.Album(shared[0].ID)
+	if err != nil || info.Name != "Trip" || names(items) != "bo.jpg" {
+		t.Errorf("album: %v %v %v", info.Name, names(items), err)
+	}
+	if got := names(f.lib.Search(Query{AlbumIDs: []int64{shared[0].ID}})); got != "bo.jpg" {
+		t.Errorf("search in a shared album: %q", got)
+	}
+	// The hidden collection is not an album, and its id finds nothing.
+	for _, a := range f.lib.albums {
+		if a.Hidden {
+			if _, _, err := f.lib.Album(a.ID); !errors.Is(err, ErrNotFound) {
+				t.Error("the hidden collection is readable as an album")
+			}
+			if got := names(f.lib.Search(Query{AlbumIDs: []int64{a.ID}})); got != "" {
+				t.Errorf("search in the hidden collection: %q", got)
+			}
+		}
+	}
+	if st := f.lib.Stats(); st.Photos != 4 || st.LastSync.IsZero() {
+		t.Errorf("stats: %+v", st)
+	}
+}
+
+func TestPhotoOnlyFromTheOwnList(t *testing.T) {
+	f := setup(t)
+	if _, err := f.lib.Photo(f.ids["bo"]); err != nil {
+		t.Errorf("a photo of a shared album: %v", err)
+	}
+	if _, err := f.lib.Photo(f.ids["h"]); !errors.Is(err, ErrNotFound) {
+		t.Error("a hidden photo is readable")
+	}
+	other := f.m.AddAccount("cy@example.com", "pw")
+	col := f.m.AddCollection(other, "Private", fakemuseum.CollectionOptions{})
+	id := f.m.AddFile(col, fakemuseum.FileSpec{Name: "cy.jpg"})
+	f.clock = f.clock.Add(MaxAge)
+	if err := f.lib.Fresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.lib.Photo(id); !errors.Is(err, ErrNotFound) {
+		t.Error("someone else's photo is readable")
+	}
+	if _, err := f.lib.Thumbnail(context.Background(), id); !errors.Is(err, ErrNotFound) {
+		t.Error("someone else's thumbnail is readable")
+	}
+	if _, err := f.lib.Open(context.Background(), id); !errors.Is(err, ErrNotFound) {
+		t.Error("someone else's original is readable")
+	}
+}
+
+func TestIncrementalSync(t *testing.T) {
+	f := setup(t)
+	// A new photo shows after MaxAge, not before.
+	newID := f.m.AddFile(f.collection(t, "Camera"), fakemuseum.FileSpec{Name: "new.jpg", Taken: day(10)})
+	f.clock = f.clock.Add(time.Minute)
+	_ = f.lib.Fresh(context.Background())
+	if _, err := f.lib.Photo(newID); err == nil {
+		t.Error("synced before MaxAge")
+	}
+	f.clock = f.clock.Add(MaxAge)
+	if err := f.lib.Fresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.lib.Photo(newID); err != nil {
+		t.Error("new photo missing after sync")
+	}
+	// A removed photo goes.
+	f.m.Remove(f.collection(t, "Camera"), f.ids["b"])
+	f.clock = f.clock.Add(MaxAge)
+	if err := f.lib.Fresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.lib.Photo(f.ids["b"]); !errors.Is(err, ErrNotFound) {
+		t.Error("removed photo still listed")
+	}
+}
+
+// collection finds a fake collection by name through the museum's view.
+func (f *fixture) collection(t *testing.T, name string) *fakemuseum.Collection {
+	t.Helper()
+	c := f.m.Collection(name)
+	if c == nil {
+		t.Fatalf("no collection %q", name)
+	}
+	return c
+}
+
+func TestThumbnail(t *testing.T) {
+	f := setup(t)
+	img, err := f.lib.Thumbnail(context.Background(), f.ids["a"])
+	if err != nil || string(img) != "jpeg-a.jpg" {
+		t.Fatalf("%q %v", img, err)
+	}
+}
+
+func TestOpenSeeksByChunk(t *testing.T) {
+	f := setup(t)
+	content := make([]byte, 2*entecrypto.PlainChunkSize+5000)
+	_, _ = rand.Read(content)
+	id := f.m.AddFile(f.collection(t, "Camera"), fakemuseum.FileSpec{Name: "big.mov", Video: true, Content: content})
+	f.clock = f.clock.Add(MaxAge)
+	if err := f.lib.Fresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	file, err := f.lib.Open(context.Background(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	if file.Size() != int64(len(content)) {
+		t.Fatalf("size %d", file.Size())
+	}
+	// Start in the third chunk: two 16-byte MAC reads, then the chunk.
+	offset := int64(2*entecrypto.PlainChunkSize + 100)
+	if _, err := file.Seek(offset, io.SeekStart); err != nil {
+		t.Fatal(err)
+	}
+	before := len(f.m.StorageCalls())
+	got := make([]byte, 50)
+	if _, err := io.ReadFull(file, got); err != nil || !bytes.Equal(got, content[offset:offset+50]) {
+		t.Fatalf("read at %d: %v", offset, err)
+	}
+	calls := f.m.StorageCalls()[before:]
+	if len(calls) != 3 || !strings.HasSuffix(calls[0], "-"+itoa(entecrypto.CipherChunkSize-1)) {
+		t.Errorf("storage calls: %v", calls)
+	}
+	// The MACs are remembered: seeking again needs one request.
+	if _, err := file.Seek(offset+10, io.SeekStart); err != nil {
+		t.Fatal(err)
+	}
+	before = len(f.m.StorageCalls())
+	if _, err := io.ReadFull(file, got); err != nil || !bytes.Equal(got, content[offset+10:offset+60]) {
+		t.Fatal(err)
+	}
+	if n := len(f.m.StorageCalls()) - before; n != 1 {
+		t.Errorf("%d storage calls after the MACs were known", n)
+	}
+	// Reading everything from the start works too.
+	if _, err := file.Seek(0, io.SeekStart); err != nil {
+		t.Fatal(err)
+	}
+	all, err := io.ReadAll(file)
+	if err != nil || !bytes.Equal(all, content) {
+		t.Fatalf("read all: %d bytes, %v", len(all), err)
+	}
+}
+
+func itoa(n int) string { return strconv.Itoa(n) }
+
+func TestLiveImage(t *testing.T) {
+	f := setup(t)
+	var buf bytes.Buffer
+	z := zip.NewWriter(&buf)
+	for name, body := range map[string]string{"image.heic": "still", "video.mov": "motion"} {
+		w, _ := z.Create(name)
+		_, _ = w.Write([]byte(body))
+	}
+	_ = z.Close()
+	id := f.m.AddFile(f.collection(t, "Camera"), fakemuseum.FileSpec{Name: "live.heic", Live: true, Content: buf.Bytes()})
+	f.clock = f.clock.Add(MaxAge)
+	if err := f.lib.Fresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	img, ext, err := f.lib.LiveImage(context.Background(), id)
+	if err != nil || string(img) != "still" || ext != ".heic" {
+		t.Fatalf("%q %q %v", img, ext, err)
+	}
+	if _, _, err := f.lib.LiveImage(context.Background(), f.ids["a"]); !errors.Is(err, ErrNotLive) {
+		t.Errorf("not live: %v", err)
+	}
+}

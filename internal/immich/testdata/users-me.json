@@ -1,0 +1,19 @@
+{
+  "avatarColor": "primary",
+  "createdAt": "2024-05-20T12:00:00.000Z",
+  "deletedAt": null,
+  "email": "ana@example.com",
+  "id": "00000000-0000-4000-b000-0000000003e9",
+  "isAdmin": false,
+  "license": null,
+  "name": "ana",
+  "oauthId": "",
+  "profileChangedAt": "1970-01-01T00:00:00.000Z",
+  "profileImagePath": "",
+  "quotaSizeInBytes": null,
+  "quotaUsageInBytes": null,
+  "shouldChangePassword": false,
+  "status": "active",
+  "storageLabel": null,
+  "updatedAt": "2024-05-20T12:00:00.000Z"
+}
