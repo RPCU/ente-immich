@@ -29,8 +29,12 @@ Dawarich or TREK: the bridge looks like an Immich server to them.
 3. Choose what the key may do besides seeing (default: see only): **Upload**,
    **Change** (favourite, archive, date, place, description, albums), **Move
    to trash**; or the presets *See only* and *See and change everything*.
-   Dawarich only reads (See is enough); TREK reads, and uploads if you use
-   its photo upload (See + Upload).
+   Dawarich reads, and with its *Enrich photos* writes places onto photos
+   without one (See, + Change for enrichment: `PUT /api/assets/{id}` with
+   `latitude`/`longitude`); TREK reads, and uploads if you use its photo
+   upload (See + Upload). Dawarich calls the bridge only when someone uses
+   photos in it (map or trips with photos, the Immich import, enrichment):
+   it has no scheduled Immich job.
 4. Copy the API key (shown once) and the address into the app:
    - Dawarich: Settings → Integrations → Immich, `http://ente-immich.ente.svc:8081`.
    - TREK: Settings → Photo providers → Immich, `https://photos-api.rpcu.io/immich`.
@@ -72,7 +76,7 @@ of Immich 1.133 and later.
 | `GET /api/people` | See (`person.read`) | clients | always empty (stub, see below) |
 | `POST /api/assets` (multipart `assetData` + `fileCreatedAt`, `fileModifiedAt`, `filename`, `isFavorite`, `visibility`) | Upload (`asset.upload`) | uploaders, mobile apps | encrypted like Ente's apps into the person's Uncategorized; `201 {id, status:"created"}`, or `200 {id, status:"duplicate"}` when the same content (Ente's BLAKE2b hash) is already theirs. Date and place from the JPEG's EXIF when present. Up to 4 GiB (413 above) |
 | `POST /api/assets/bulk-upload-check`, `POST /api/assets/exist` | Upload (`asset.upload`) | uploaders | everything accepted / nothing exists (Ente has no SHA-1 or device ids); duplicates are caught on upload |
-| `PUT /api/assets/{id}`, `PUT /api/assets` (`ids`) | Change (`asset.update`) | clients | `isFavorite` (Ente's Favorites, made if missing), `visibility` `archive`/`timeline` (or `isArchived`), `dateTimeOriginal`, `latitude`+`longitude`, `description`; own photos only (403 for others'). The single form answers the asset, the bulk one 204 |
+| `PUT /api/assets/{id}`, `PUT /api/assets` (`ids`) | Change (`asset.update`) | Dawarich (enrichment), clients | `isFavorite` (Ente's Favorites, made if missing), `visibility` `archive`/`timeline` (or `isArchived`), `dateTimeOriginal`, `latitude`+`longitude`, `description`; own photos only (403 for others'). The single form answers the asset, the bulk one 204 |
 | `DELETE /api/assets` (`ids`, `force`) | Move to trash (`asset.delete`) | clients | moves own photos to Ente's trash (restorable there). `force` is ignored: the bridge never deletes for good |
 | `POST /api/albums` (`albumName`, `description`, `assetIds`) | Change (`album.create`) | clients | a new album with the person's own photos; `albumUsers` refused (share in RPCU Photos) |
 | `PATCH /api/albums/{id}` | Change (`album.update`) | clients | `albumName`, `description`; the owner only |

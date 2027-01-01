@@ -37,7 +37,7 @@
             <p class="small"><b>See</b> your photos and albums: always.</p>
             {{- template "permboxes" (boxes .Choose allperms)}}
             <p class="presets" hidden><button class="btn" type="button" data-preset="none">See only</button> <button class="btn" type="button" data-preset="all">See and change everything</button></p>
-            <p class="dim small">Dawarich only reads: <b>See</b> is enough. TREK: <b>See</b>, plus <b>Upload</b> if you use its photo upload. Give a key only what its app needs: you can take a permission away later without your password.</p>
+            <p class="dim small">Dawarich: <b>See</b>, plus <b>Change</b> if you use its <i>Enrich photos</i> (it writes places onto photos without one). TREK: <b>See</b>, plus <b>Upload</b> if you use its photo upload. Give a key only what its app needs: you can take a permission away later without your password.</p>
           </fieldset>
           <div class="actions"><button class="btn primary" type="submit">{{if .Rekey}}Make a new key{{else}}Connect{{end}}</button></div>
         </form>

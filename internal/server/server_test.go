@@ -507,7 +507,7 @@ func TestConnectFormPermissions(t *testing.T) {
 	for _, want := range []string{
 		`name="perm" value="upload">`, `name="perm" value="change">`, `name="perm" value="trash">`,
 		`data-preset="none"`, `data-preset="all"`, `class="presets" hidden`,
-		"Dawarich only reads", "plus <b>Upload</b> if you use its photo upload",
+		"plus <b>Change</b> if you use its <i>Enrich photos</i>", "plus <b>Upload</b> if you use its photo upload",
 	} {
 		if !strings.Contains(page, want) {
 			t.Errorf("form lacks %q", want)
