@@ -266,6 +266,7 @@ func ToAlbum(a library.AlbumInfo, ownerEmail string, assets []library.Item) Albu
 		OwnerID:           UserID(a.OwnerID),
 		Owner:             user(a.OwnerID, ownerEmail),
 		AlbumName:         a.Name,
+		Description:       a.Description,
 		CreatedAt:         formatMicros(a.Updated),
 		UpdatedAt:         formatMicros(a.Updated),
 		AssetCount:        a.Count,
@@ -280,7 +281,11 @@ func ToAlbum(a library.AlbumInfo, ownerEmail string, assets []library.Item) Albu
 		out.AlbumThumbnailAssetID, out.StartDate, out.EndDate, out.LastModifiedAssetTimestamp = &cover, &start, &end, &end
 	}
 	for _, s := range a.Sharees {
-		out.AlbumUsers = append(out.AlbumUsers, AlbumUser{User: user(s.ID, s.Email), Role: "viewer"})
+		role := "viewer"
+		if s.Role == "COLLABORATOR" || s.Role == "ADMIN" {
+			role = "editor"
+		}
+		out.AlbumUsers = append(out.AlbumUsers, AlbumUser{User: user(s.ID, s.Email), Role: role})
 	}
 	for _, it := range assets {
 		out.Assets = append(out.Assets, ToAsset(it, true))

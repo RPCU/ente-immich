@@ -141,7 +141,10 @@ func finish(a *Auth, cookie *http.Cookie, state string) (Identity, error) {
 func setup(t *testing.T) (*Auth, *fakeProvider) {
 	t.Helper()
 	p := newProvider(t)
-	a, err := New(config.Config{Issuer: p.srv.URL, ClientID: "client", ClientSecret: "secret", PublicURL: "https://code.example"}, p.srv.Client())
+	a, err := New(
+		config.Config{Issuer: p.srv.URL, ClientID: "client", ClientSecret: "secret", PublicURL: "https://code.example", BasePath: "/apps"},
+		p.srv.Client(),
+	)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -153,7 +156,7 @@ func TestCallbackSucceeds(t *testing.T) {
 	cookie, q := start(t, a, p)
 	for k, want := range map[string]string{
 		"scope": "openid email", "response_type": "code", "code_challenge_method": "S256",
-		"redirect_uri": "https://code.example/callback", "client_id": "client", "max_age": "600",
+		"redirect_uri": "https://code.example/apps/callback", "client_id": "client", "max_age": "600",
 	} {
 		if q.Get(k) != want {
 			t.Errorf("authorize %s = %q, want %q", k, q.Get(k), want)

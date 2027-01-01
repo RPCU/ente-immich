@@ -1,18 +1,29 @@
 # AGENTS.md
 
 - Go, no cgo: standard library plus `pgx`, `golang.org/x/crypto`,
-  `kong/go-srp` (Ente's login) and `minio/blake2b-simd` (libsodium's KDF).
+  `kong/go-srp` (Ente's login), `minio/blake2b-simd` (libsodium's KDF and
+  Ente's content hash) and `golang.org/x/image` (WebP decoding, thumbnail
+  scaling). No external tools (no ffmpeg, no libheif).
   One template, one stylesheet, one small script (`web/static/copy.js`).
 - Layout: `internal/config` (`ENTE_IMMICH_*`), `internal/auth` (OIDC, same as
   ente-code), `internal/entecrypto` (copied Ente crypto + `seek.go`),
-  `internal/ente` (museum client: login, lists, downloads, logout),
-  `internal/library` (one person's decrypted list, searches, media),
+  `internal/ente` (museum client: login, lists, downloads, logout;
+  `write.go`: every museum write), `internal/library` (one person's
+  decrypted list, searches, media; `write.go`, `albums_write.go`,
+  `upload.go`: changes, done the way Ente's web app does them),
+  `internal/media` (kind, JPEG EXIF, thumbnails),
   `internal/store` (links, sealed secrets, key hashes), `internal/server`
-  (setup page, port 8080), `internal/immich` (the API, port 8081),
-  `internal/fakemuseum` (tests only).
+  (setup page, port 8080, under `BASE_PATH`), `internal/immich` (the API,
+  port 8081; writes in `upload.go`, `edit.go`, `albumsw.go`),
+  `internal/fakemuseum` (tests only; `writes.go` applies museum's rules).
+- The setup page is the "Other apps" tab of the RPCU Photos account on
+  ente-code's host: its header and tab styles are copied from RPCU/ente-code
+  (`web/templates/page.html`, the end of `web/static/app.css`): change both
+  together.
 - The README's security model and endpoint table must stay true.
 - Configuration (`ENTE_IMMICH_*`, table in the README) includes
-  `API_PUBLIC_URL` (the API's own public host, shown on the page),
+  `BASE_PATH` (the page's path on `PUBLIC_URL`'s host), `UPLOAD_DIR`,
+  `API_PUBLIC_URL` (the API's own public address, shown on the page),
   `TRUSTED_PROXIES` (CIDRs whose `X-Forwarded-For` is believed; empty:
   ignored) and `STORAGE_HOSTS` (where downloads may go). Add new ones to
   `internal/config`, its test and the README together.
@@ -25,21 +36,36 @@ devenv shell -- bash -c 'gofumpt -l . && golines --max-len=160 --dry-run . && go
 
 ## Rules
 
-- Read-only. Nothing may write to Ente; every Immich write answers 403.
+- Never delete for good. Deleting is `POST /files/trash`; `force` is
+  ignored; there is no client method for `/trash/delete`, `/trash/empty` or
+  deleting a collection without `keepFiles=true`, and none may be added.
+  Taking a person's own file out of their album moves it to another of
+  their collections (Uncategorized at worst), never orphans it. Write tests
+  end with `noPermanentDeletes`.
 - Every asset/album lookup goes through the caller's `library.Library`: an id
-  they can't see is `ErrNotFound` → 404. Never look up by id anywhere else.
+  they can't see is `ErrNotFound` → 404 (and nothing reaches museum); seen
+  but someone else's is `ErrForbidden` → 403. Never look up by id anywhere
+  else.
+- Writes go through `library` methods: they hold `writeMu`, follow what
+  Ente's web app does (cite the file), and end with `refresh` so the next
+  read sees the change. Magic metadata updates send museum's version back
+  and retry once after a refresh on `ente.ErrConflict`.
+- Uploads are never held in memory: `library.Spool` encrypts into an
+  unlinked temporary file; only ciphertext touches the disk.
 - Never log or put in an error: passwords, derived keys, tokens, API keys,
   file names, captions, coordinates, the database URL. Log the Zitadel `sub`
   and route patterns (never raw paths with queries: `?key=` holds a key).
 - Password and derived key only in memory for the connection; `Pending.Wipe`
   on every path. Connections only for the session's verified email.
-- Storage downloads only through `ente.Client.Open` (allowlist, https, no
-  redirects). Outbound requests have timeouts and size caps.
+- Storage downloads only through `ente.Client.Open`, uploads only through
+  `ente.Client.Put` (allowlist, https, no redirects). Outbound requests have
+  timeouts and size caps.
 - Log errors through `ente.SafeError` (a failed request's host only).
 - Media is inline only for the types in `immich.inlineTypes`; everything
   else is an `application/octet-stream` attachment.
 - A valid API key is looked up before any failed-auth limit applies.
-- Port 8080 never routes `/api`; 8081 only `/api` and `/healthz` (tests).
+- Port 8080 routes only `BASE_PATH` and `/healthz` (never `/api`); 8081 only
+  `/api` and `/healthz` (tests).
 - Pushing to `main` builds `zot.rpcu.io/public/ente-immich:<8-char SHA>`
   (tests first). atlas pins the tag in `clusters/production/ente`.
 
@@ -56,6 +82,20 @@ devenv shell -- bash -c 'gofumpt -l . && golines --max-len=160 --dry-run . && go
    `TestClientsFields`, run `go test ./internal/immich -update`, read the new
    `testdata/*.json`, and add the row to the README's table.
 
+A write also needs:
+
+5. The museum call in `internal/ente/write.go`, with the route and request
+   struct of museum (`server/cmd/museum/main.go`, `server/ente/*.go`) in its
+   comment, and the same endpoint in `internal/fakemuseum/writes.go` with
+   museum's permission checks (the fake must refuse what museum refuses).
+6. A `library` method (see Rules) that checks ownership first and lets
+   `sortOut`/`own` answer 404/403.
+7. Tests in `internal/immich/writes_test.go`: the round trip (read back
+   through the API), another person's id → 404 with no museum call
+   (`TestWritesStayInTheCallersLibrary`), someone else's photo or album →
+   403, and `noPermanentDeletes`. Update the README's table and security
+   model.
+
 ## Upgrading the copied Ente code
 
 Copied from github.com/ente/ente at commit
@@ -66,13 +106,22 @@ Copied from github.com/ente/ente at commit
 - `internal/entecrypto/crypto.go` ← `cli/internal/crypto/crypto.go` and
   `crypto_native.go`, trimmed
 - `internal/ente` follows `cli/internal/api` (request and response shapes)
-  and `cli/pkg/live_photo.go` (the zip's `image.*`/`video.*` entries).
+  and `cli/pkg/live_photo.go` (the zip's `image.*`/`video.*` entries);
+  `write.go` follows museum's routes and request structs.
+- `internal/library` writes and uploads follow the web app:
+  `web/packages/new/photos/services/{collection,file}.ts`,
+  `web/packages/gallery/services/upload/{upload-service,remote,thumbnail}.ts`,
+  `web/packages/media/{magic-metadata,file-metadata}.ts` and
+  `web/packages/base/crypto/libsodium.ts` (hash, blobs).
 
 To re-diff against a newer commit:
 
 ```sh
 OLD=d7115b1ee4e7a98908d029923ed864e3328ae2b9 NEW=<commit>
-for f in cli/internal/crypto/{stream,utils,crypto,crypto_native}.go cli/internal/api/{login,login_type,collection,files}.go cli/pkg/live_photo.go; do
+for f in cli/internal/crypto/{stream,utils,crypto,crypto_native}.go cli/internal/api/{login,login_type,collection,files}.go cli/pkg/live_photo.go \
+  server/cmd/museum/main.go server/ente/{file,collection,trash,upload}.go \
+  web/packages/new/photos/services/{collection,file}.ts web/packages/gallery/services/upload/{upload-service,remote,thumbnail}.ts \
+  web/packages/media/{magic-metadata,file-metadata}.ts web/packages/base/crypto/libsodium.ts; do
   for c in $OLD $NEW; do gh api "repos/ente/ente/contents/$f?ref=$c" --jq .content | base64 -d > "/tmp/$c-$(basename $f)"; done
   diff -u "/tmp/$OLD-$(basename $f)" "/tmp/$NEW-$(basename $f)"
 done
@@ -80,4 +129,6 @@ done
 
 Port what changed, update the commit in the headers and here, and run the
 tests (the fake museum encrypts the way the apps do: change it too if the
-format moves). Ente's file chunk size (4 MiB) is what `seek.go` relies on.
+format moves). Ente's file chunk size (4 MiB) is what `seek.go` and
+`library.Spool` rely on; Ente's visibility values (archived 1, hidden 2)
+are in `internal/ente/decrypt.go`.

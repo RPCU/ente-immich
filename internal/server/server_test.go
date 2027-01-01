@@ -52,7 +52,12 @@ func setup(t *testing.T) *fixture {
 	t.Cleanup(m.Close)
 	f := &fixture{m: m, ana: m.AddAccount("ana@example.com", "pw"), store: store.NewMemory(), logs: &bytes.Buffer{}}
 	f.auth = &fakeAuth{id: auth.Identity{Subject: "sub-ana", Email: " Ana@Example.com "}}
-	cfg := config.Config{PublicURL: "https://photos-link.example", APIPublicURL: "https://photos-immich.example", ImmichURL: "http://ente-immich.ente.svc:8081"}
+	cfg := config.Config{
+		PublicURL:    "https://photos-code.example",
+		BasePath:     "/apps",
+		APIPublicURL: "https://photos-api.example/immich",
+		ImmichURL:    "http://ente-immich.ente.svc:8081",
+	}
 	c := m.Client()
 	s, err := New(cfg, slog.New(slog.NewTextHandler(f.logs, nil)), f.auth, c, f.store, library.NewRegistry(c))
 	if err != nil {
@@ -62,13 +67,20 @@ func setup(t *testing.T) *fixture {
 	return f
 }
 
+// do requests a path of the page (under /apps).
 func (f *fixture) do(t *testing.T, method, path string, form url.Values) (*httptest.ResponseRecorder, string) {
+	t.Helper()
+	return f.raw(t, method, "/apps"+path, form)
+}
+
+// raw requests any path of the host.
+func (f *fixture) raw(t *testing.T, method, path string, form url.Values) (*httptest.ResponseRecorder, string) {
 	t.Helper()
 	var body io.Reader
 	if form != nil {
 		body = strings.NewReader(form.Encode())
 	}
-	r := httptest.NewRequest(method, "https://photos-link.example"+path, body)
+	r := httptest.NewRequest(method, "https://photos-code.example"+path, body)
 	if form != nil {
 		r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	}
@@ -88,7 +100,7 @@ func (f *fixture) do(t *testing.T, method, path string, form url.Values) (*httpt
 func (f *fixture) signIn(t *testing.T) {
 	t.Helper()
 	w, _ := f.do(t, "GET", "/callback?code=x&state=y", nil)
-	if w.Code != http.StatusSeeOther || w.Header().Get("Location") != "/" {
+	if w.Code != http.StatusSeeOther || w.Header().Get("Location") != "/apps" {
 		t.Fatalf("callback: %d %s", w.Code, w.Header())
 	}
 	c := w.Result().Cookies()[0]
@@ -96,7 +108,7 @@ func (f *fixture) signIn(t *testing.T) {
 		t.Errorf("cookie: %+v", c)
 	}
 	f.cookie = c.Name + "=" + c.Value
-	f.do(t, "GET", "/", nil)
+	f.do(t, "GET", "", nil)
 }
 
 func (f *fixture) post(t *testing.T, path string, fields ...string) (*httptest.ResponseRecorder, string) {
@@ -127,8 +139,8 @@ func (f *fixture) keyWorks(t *testing.T, key string) bool {
 
 func TestSignedOutPage(t *testing.T) {
 	f := setup(t)
-	w, page := f.do(t, "GET", "/", nil)
-	if w.Code != 200 || !strings.Contains(page, `href="/login"`) || strings.Contains(page, "password") {
+	w, page := f.do(t, "GET", "", nil)
+	if w.Code != 200 || !strings.Contains(page, `href="/apps/login"`) || strings.Contains(page, "password") {
 		t.Errorf("%d %s", w.Code, page)
 	}
 	h := w.Header()
@@ -147,7 +159,7 @@ func TestSignedOutPage(t *testing.T) {
 func TestConnectFlow(t *testing.T) {
 	f := setup(t)
 	f.signIn(t)
-	_, page := f.do(t, "GET", "/", nil)
+	_, page := f.do(t, "GET", "", nil)
 	if !strings.Contains(page, `value="ana@example.com" disabled`) || !strings.Contains(page, `name="password"`) || strings.Contains(page, `name="code"`) {
 		t.Fatalf("connect form: %s", page)
 	}
@@ -167,8 +179,8 @@ func TestConnectFlow(t *testing.T) {
 		t.Errorf("wrong password: %d %s", w.Code, page)
 	}
 	key := f.connect(t)
-	_, page = f.do(t, "GET", "/", nil)
-	for _, want := range []string{"https://photos-immich.example", "http://ente-immich.ente.svc:8081", "Connected since", "Disconnect", "New key", "TREK", "Dawarich"} {
+	_, page = f.do(t, "GET", "", nil)
+	for _, want := range []string{"https://photos-api.example/immich", "http://ente-immich.ente.svc:8081", "Connected since", "Disconnect", "New key", "TREK", "Dawarich"} {
 		if !strings.Contains(page, want) {
 			t.Errorf("linked page lacks %q", want)
 		}
@@ -244,7 +256,7 @@ func TestReconnectKeepsTheKey(t *testing.T) {
 	f.signIn(t)
 	key := f.connect(t)
 	_ = f.store.MarkBroken(context.Background(), "sub-ana")
-	_, page := f.do(t, "GET", "/", nil)
+	_, page := f.do(t, "GET", "", nil)
 	if !strings.Contains(page, "Connect again") || !strings.Contains(page, `name="password"`) {
 		t.Fatalf("broken page: %s", page)
 	}
@@ -279,18 +291,70 @@ func TestPostsNeedASession(t *testing.T) {
 	}
 }
 
-func TestTheAPIIsNotServedHere(t *testing.T) {
+// Only the base path and /healthz are served: the host's other paths are
+// ente-code's, and the API is the other port's.
+func TestOnlyTheBasePathIsServed(t *testing.T) {
 	f := setup(t)
-	for _, p := range []string{"/api/search/metadata", "/api/server/ping", "/api/users/me"} {
-		if w, _ := f.do(t, "GET", p, nil); w.Code != 404 {
+	for _, p := range []string{
+		"/", "/login", "/callback", "/static/copy.js", "/api/search/metadata", "/api/server/ping", "/apps/api/users/me",
+		"/appsx", "/apps-old/login", "/APPS",
+	} {
+		if w, _ := f.raw(t, "GET", p, nil); w.Code != 404 {
 			t.Errorf("GET %s: %d", p, w.Code)
 		}
 	}
-	if w, _ := f.do(t, "POST", "/api/search/metadata", url.Values{}); w.Code != 404 {
-		t.Errorf("POST: %d", w.Code)
+	for _, p := range []string{"/link", "/key", "/unlink", "/api/search/metadata"} {
+		if w, _ := f.raw(t, "POST", p, url.Values{}); w.Code != 404 {
+			t.Errorf("POST %s: %d", p, w.Code)
+		}
 	}
-	if w, _ := f.do(t, "GET", "/static/copy.js", nil); w.Code != 200 {
-		t.Errorf("copy.js: %d", w.Code)
+	for _, p := range []string{"/healthz", "/apps", "/apps/static/copy.js", "/apps/static/app.css"} {
+		if w, _ := f.raw(t, "GET", p, nil); w.Code != 200 {
+			t.Errorf("GET %s: %d", p, w.Code)
+		}
+	}
+	if w, _ := f.raw(t, "GET", "/apps/", nil); w.Code != http.StatusMovedPermanently || w.Header().Get("Location") != "/apps" {
+		t.Errorf("/apps/: %d %s", w.Code, w.Header().Get("Location"))
+	}
+}
+
+// Every link, file and form of the page stays under the base path, and the
+// tabs match ente-code's.
+func TestPageLinksStayUnderTheBasePath(t *testing.T) {
+	f := setup(t)
+	check := func(page string) {
+		t.Helper()
+		for _, m := range regexp.MustCompile(`(?:href|src|action)="([^"]*)"`).FindAllStringSubmatch(page, -1) {
+			switch u := m[1]; {
+			case u == "/" || u == "https://photos.rpcu.io": // the Sign-in codes tab, the brand
+			case u == "/apps" || strings.HasPrefix(u, "/apps/"):
+			default:
+				t.Errorf("link outside the base path: %q", u)
+			}
+		}
+		for _, want := range []string{
+			`<a href="/">Sign-in codes</a>`, `<a href="/apps" aria-current="page">Other apps</a>`, `aria-label="RPCU Photos account"`,
+			`<a class="brand" href="https://photos.rpcu.io">`, "· RPCU Photos account</title>",
+		} {
+			if !strings.Contains(page, want) {
+				t.Errorf("missing %q", want)
+			}
+		}
+	}
+	_, page := f.do(t, "GET", "", nil)
+	check(page)
+	if !strings.Contains(page, `href="/apps/login"`) || !strings.Contains(page, "Never delete for good") {
+		t.Error("signed-out page")
+	}
+	f.signIn(t)
+	_, page = f.do(t, "GET", "", nil)
+	check(page)
+	_, page = f.post(t, "/link", "password", "pw")
+	check(page)
+	for _, want := range []string{`action="/apps/key"`, `action="/apps/unlink"`, "https://photos-api.example/immich", "goes to your Ente trash"} {
+		if !strings.Contains(page, want) {
+			t.Errorf("linked page misses %q", want)
+		}
 	}
 }
 

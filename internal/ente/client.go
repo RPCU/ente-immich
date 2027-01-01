@@ -157,13 +157,18 @@ type Collection struct {
 type CollectionUser struct {
 	ID    int64  `json:"id"`
 	Email string `json:"email"`
+	// Role is a sharee's: VIEWER, COLLABORATOR or ADMIN.
+	Role string `json:"role,omitempty"`
 }
 
 // FileAttributes is one encrypted part of a file (content, thumbnail,
 // metadata).
 type FileAttributes struct {
+	// ObjectKey names the uploaded object (content and thumbnail, on upload).
+	ObjectKey        string `json:"objectKey,omitempty"`
 	EncryptedData    string `json:"encryptedData,omitempty"`
 	DecryptionHeader string `json:"decryptionHeader"`
+	Size             int64  `json:"size,omitempty"`
 }
 
 // File is a file as a collection's diff lists it (everything encrypted).

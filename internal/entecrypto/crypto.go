@@ -8,6 +8,7 @@
 package entecrypto
 
 import (
+	"crypto/rand"
 	"encoding/base64"
 	"encoding/binary"
 	"errors"
@@ -103,8 +104,8 @@ func DecryptChaCha20poly1305(data, key, header []byte) ([]byte, error) {
 	return decoded, nil
 }
 
-// EncryptChaCha20poly1305 makes a one-chunk secretstream (used by tests and
-// by nothing that reaches Ente).
+// EncryptChaCha20poly1305 makes a one-chunk secretstream: how Ente encrypts
+// metadata, magic metadata and thumbnails (libsodium.ts encryptBlob).
 func EncryptChaCha20poly1305(data, key []byte) (encrypted, header []byte, err error) {
 	encryptor, header, err := NewEncryptor(key)
 	if err != nil {
@@ -122,6 +123,30 @@ func SecretBoxOpenBase64(cipher, nonce string, key []byte) ([]byte, error) {
 		return nil, ErrOpenBox
 	}
 	return SecretBoxOpen(c, n, key)
+}
+
+// SecretBoxSeal is libsodium's crypto_secretbox_easy with a random nonce:
+// how Ente seals collection and file keys (libsodium.ts encryptBox).
+func SecretBoxSeal(msg, k []byte) (cipher, nonce []byte, err error) {
+	if len(k) != 32 {
+		return nil, nil, errors.New("secretbox key must be 32 bytes")
+	}
+	var n [24]byte
+	var key [32]byte
+	if _, err := rand.Read(n[:]); err != nil {
+		return nil, nil, err
+	}
+	copy(key[:], k)
+	return secretbox.Seal(nil, msg, &n, &key), n[:], nil
+}
+
+// SecretBoxSealBase64 is SecretBoxSeal with standard base64 outputs.
+func SecretBoxSealBase64(msg, k []byte) (cipher, nonce string, err error) {
+	c, n, err := SecretBoxSeal(msg, k)
+	if err != nil {
+		return "", "", err
+	}
+	return base64.StdEncoding.EncodeToString(c), base64.StdEncoding.EncodeToString(n), nil
 }
 
 // SecretBoxOpen is libsodium's crypto_secretbox_open_easy.

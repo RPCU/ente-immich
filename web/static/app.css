@@ -74,3 +74,11 @@ input.secret { width: 100%; box-sizing: border-box; }
 .status dd { margin: 0; }
 .apps { display: grid; gap: 10px; padding-left: 20px; margin: 0; }
 input[disabled] { opacity: .8; }
+/* Account tabs: mirrors RPCU/ente-code web/static/app.css (its /apps tab is this
+   page): keep both in step. */
+.top { gap: 16px; flex-wrap: wrap; }
+.tabs { display: flex; gap: 4px; margin-left: auto; }
+.tabs a { padding: 6px 12px; border-radius: 999px; color: var(--dim); text-decoration: none; font-size: 14px; font-weight: 550; }
+.tabs a:hover { color: var(--text); background: var(--card-2); }
+.tabs a[aria-current="page"] { color: var(--text); background: var(--card-2); }
+@media (max-width: 480px) { .brand span { display: none; } }

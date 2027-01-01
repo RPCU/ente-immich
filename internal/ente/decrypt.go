@@ -10,9 +10,12 @@ import (
 	"github.com/RPCU/ente-immich/internal/entecrypto"
 )
 
-// Ente's visibility values, in the magic metadata of files and collections.
+// Ente's visibility values, in the magic metadata of files and collections
+// (web/packages/media/file-metadata.ts ItemVisibility: visible 0,
+// archived 1, hidden 2).
 const (
-	visibilityArchived = 1
+	VisibilityVisible  = 0
+	VisibilityArchived = 1
 	visibilityHidden   = 2
 	// subTypeDefaultHidden is the collection that holds hidden files.
 	subTypeDefaultHidden = 2
@@ -23,6 +26,13 @@ const (
 	TypeFavorites     = "favorites"
 	TypeUncategorized = "uncategorized"
 )
+
+// Magic is decrypted magic metadata and the version museum has: an update
+// merges into Data and sends Version back.
+type Magic struct {
+	Version int
+	Data    map[string]any
+}
 
 // Album is a decrypted collection: only what the bridge needs.
 type Album struct {
@@ -38,6 +48,33 @@ type Album struct {
 	Updated  int64
 	Hidden   bool
 	Archived bool
+	// Description is the album's caption; Public its public magic metadata.
+	Description string
+	Public      Magic
+}
+
+// Role is the account's role in the album: OWNER, or its sharee role
+// (VIEWER, COLLABORATOR, ADMIN).
+func (a Album) Role(userID int64) string {
+	if a.OwnerID == userID {
+		return "OWNER"
+	}
+	for _, s := range a.Sharees {
+		if s.ID == userID {
+			return s.Role
+		}
+	}
+	return ""
+}
+
+// CanAdd says the account may add its files (museum's CanAdd: owner,
+// collaborator, admin).
+func (a Album) CanAdd(userID int64) bool {
+	switch a.Role(userID) {
+	case "OWNER", "COLLABORATOR", "ADMIN":
+		return true
+	}
+	return false
 }
 
 // Owned says the account owns the album.
@@ -90,7 +127,14 @@ func DecryptCollection(s Secrets, c Collection) (Album, error) {
 			return Album{}, errors.New("collection metadata can't be decrypted")
 		}
 		a.Hidden = m.Visibility == visibilityHidden || m.SubType == subTypeDefaultHidden
-		a.Archived = m.Visibility == visibilityArchived
+		a.Archived = m.Visibility == VisibilityArchived
+	}
+	if pm := c.PublicMagicMetadata; pm != nil && pm.Data != "" {
+		a.Public.Version = pm.Version
+		if err := openJSON(pm, key, &a.Public.Data); err != nil {
+			return Album{}, errors.New("collection public metadata can't be decrypted")
+		}
+		a.Description, _ = a.Public.Data["caption"].(string)
 	}
 	return a, nil
 }
@@ -124,6 +168,11 @@ type Photo struct {
 	Size     int64
 	Archived bool
 	Hidden   bool
+	// Hash is Ente's content hash (base64 BLAKE2b-512; "image:video" for
+	// live photos), used to spot duplicates.
+	Hash string
+	// Private and Public are the magic metadata, for updates.
+	Private, Public Magic
 	// Key, FileHeader and ThumbHeader decrypt the content and the thumbnail.
 	Key         []byte
 	FileHeader  []byte
@@ -166,6 +215,21 @@ func DecryptFile(a Album, f File) (Photo, error) {
 	if f.Info != nil {
 		p.Size = f.Info.FileSize
 	}
+	if f.MagicMetadata != nil {
+		p.Private = Magic{Version: f.MagicMetadata.Version, Data: private}
+	}
+	if f.PublicMagicMetadata != nil {
+		p.Public = Magic{Version: f.PublicMagicMetadata.Version, Data: public}
+	}
+	p.Hash, _ = meta["hash"].(string)
+	if p.Hash == "" {
+		// Older live photos keep the two halves apart.
+		img, _ := meta["imageHash"].(string)
+		vid, _ := meta["videoHash"].(string)
+		if img != "" && vid != "" {
+			p.Hash = img + ":" + vid
+		}
+	}
 	p.FileType = int(number(meta["fileType"]))
 	p.Name, _ = meta["title"].(string)
 	if name, ok := public["editedName"].(string); ok && name != "" {
@@ -196,7 +260,7 @@ func DecryptFile(a Album, f File) (Photo, error) {
 		p.Lat, p.Lng = location(meta, "latitude", "longitude")
 	}
 	switch int(number(private["visibility"])) {
-	case visibilityArchived:
+	case VisibilityArchived:
 		p.Archived = true
 	case visibilityHidden:
 		p.Hidden = true

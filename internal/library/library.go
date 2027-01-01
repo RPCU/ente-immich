@@ -30,6 +30,7 @@ type Museum interface {
 	Thumbnail(ctx context.Context, s ente.Secrets, fileID int64) ([]byte, error)
 	FileURL(ctx context.Context, s ente.Secrets, fileID int64) (string, error)
 	Open(ctx context.Context, signedURL string, start, end int64) (io.ReadCloser, int64, error)
+	Writer
 }
 
 type album struct {
@@ -50,7 +51,10 @@ type Library struct {
 	secrets ente.Secrets
 	now     func() time.Time
 
-	// syncMu makes one sync at a time; mu guards the state below.
+	// writeMu makes one write at a time (so two can't both create the
+	// favorites collection); syncMu one sync at a time; mu guards the state
+	// below.
+	writeMu  sync.Mutex
 	syncMu   sync.Mutex
 	mu       sync.RWMutex
 	albums   map[int64]*album

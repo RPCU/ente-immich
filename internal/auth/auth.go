@@ -101,7 +101,7 @@ func New(cfg config.Config, client *http.Client) (*Auth, error) {
 	return &Auth{cfg: cfg, aead: aead, http: client, now: time.Now}, nil
 }
 
-func (a *Auth) redirectURI() string { return a.cfg.PublicURL + "/callback" }
+func (a *Auth) redirectURI() string { return a.cfg.PublicURL + a.cfg.BasePath + "/callback" }
 
 func (a *Auth) setLogin(w http.ResponseWriter, l login) error {
 	b, err := json.Marshal(l)

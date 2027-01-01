@@ -80,11 +80,12 @@ func serve(log *slog.Logger) error {
 	if err != nil {
 		return err
 	}
-	api := immich.New(log, db, libs, immich.Options{TrustedProxies: cfg.TrustedProxies})
+	api := immich.New(log, db, libs, immich.Options{TrustedProxies: cfg.TrustedProxies, UploadDir: cfg.UploadDir})
 	servers := []*http.Server{
 		newServer(":"+cfg.Port, page.Handler(), 30*time.Second, log),
 		// JSON answers get 3 minutes (a first sync of a large library);
-		// media answers extend their deadline on each write instead.
+		// media answers extend their deadline on each write, and uploads
+		// their read deadline on each read, instead.
 		newServer(":"+cfg.APIPort, api.Handler(), 3*time.Minute, log),
 	}
 	errCh := make(chan error, len(servers))

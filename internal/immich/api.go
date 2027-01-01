@@ -1,6 +1,7 @@
-// Package immich answers the read-only part of Immich's API from a person's
-// Ente photos, for Dawarich, TREK, photo frames and other Immich clients.
-// It never writes to Ente: every write answers 403.
+// Package immich answers Immich's API from a person's Ente photos, for
+// Dawarich, TREK, photo frames and other Immich clients: reading, and the
+// writes Ente can do (upload, favourite, archive, edit, albums, trash).
+// Deleting only ever moves photos to Ente's trash.
 //
 // One file per endpoint family (search.go, assets.go, albums.go, …), all
 // answering with the types of mapping.go. See AGENTS.md, "Adding an endpoint".
@@ -53,6 +54,9 @@ const (
 type Options struct {
 	// TrustedProxies are the peers whose X-Forwarded-For is believed.
 	TrustedProxies []netip.Prefix
+	// UploadDir holds uploads while they are encrypted ("" for the
+	// system's temporary directory).
+	UploadDir string
 }
 
 // API is the Immich-compatible API.
@@ -67,21 +71,31 @@ type API struct {
 	invalid  *limiter
 	requests *limiter
 	media    chan struct{}
+	uploads  chan struct{}
 	delay    func(context.Context)
+
+	uploadDir string
+	// maxUpload is the largest file taken (library.MaxUpload; tests lower it).
+	maxUpload int64
 
 	inFlightMu sync.Mutex
 	inFlight   map[string]int
+	uploading  map[string]int
 }
 
 // New makes the API.
 func New(log *slog.Logger, s store.Store, libs *library.Registry, o Options) *API {
 	return &API{
 		log: log, store: s, libs: libs, now: time.Now, trusted: o.TrustedProxies,
-		failed:   newLimiter(failedAuthLimit, time.Minute),
-		invalid:  newLimiter(invalidBudget, time.Second),
-		requests: newLimiter(keyRequestLimit, time.Minute),
-		media:    make(chan struct{}, mediaSlots),
-		inFlight: map[string]int{},
+		failed:    newLimiter(failedAuthLimit, time.Minute),
+		invalid:   newLimiter(invalidBudget, time.Second),
+		requests:  newLimiter(keyRequestLimit, time.Minute),
+		media:     make(chan struct{}, mediaSlots),
+		uploads:   make(chan struct{}, uploadSlots),
+		uploadDir: o.UploadDir,
+		maxUpload: library.MaxUpload,
+		inFlight:  map[string]int{},
+		uploading: map[string]int{},
 		delay: func(ctx context.Context) {
 			select {
 			case <-time.After(rand.N(time.Second)):
@@ -118,17 +132,25 @@ func (a *API) Handler() http.Handler {
 		"GET /api/albums/{id}":                a.album,
 		"GET /api/map/markers":                a.mapMarkers,
 		"GET /api/people":                     a.people,
+		// Writes (upload.go, edit.go, albumsw.go).
+		"POST /api/assets":                   a.upload,
+		"POST /api/assets/bulk-upload-check": a.bulkUploadCheck,
+		"POST /api/assets/exist":             a.existing,
+		"PUT /api/assets/{id}":               a.updateAsset,
+		"PUT /api/assets":                    a.updateAssets,
+		"DELETE /api/assets":                 a.deleteAssets,
+		"POST /api/albums":                   a.createAlbum,
+		"PATCH /api/albums/{id}":             a.updateAlbum,
+		"DELETE /api/albums/{id}":            a.deleteAlbum,
+		"PUT /api/albums/{id}/assets":        a.albumAssets,
+		"DELETE /api/albums/{id}/assets":     a.albumAssets,
 	}
 	for pattern, h := range authed {
 		mux.HandleFunc(pattern, a.authed(h))
 	}
-	// Anything else under /api: writes are refused, unknown reads are 404.
-	mux.HandleFunc("/api/", func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodGet || r.Method == http.MethodHead {
-			writeJSON(w, http.StatusNotFound, message("Not found"))
-			return
-		}
-		writeJSON(w, http.StatusForbidden, message("read-only bridge"))
+	// Anything else under /api is not something the bridge does.
+	mux.HandleFunc("/api/", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, http.StatusNotFound, message("Not supported by the Ente bridge"))
 	})
 	return a.logged(apiHeaders(mux))
 }
@@ -143,7 +165,10 @@ func apiHeaders(next http.Handler) http.Handler {
 		h.Set("Content-Security-Policy", "default-src 'none'; sandbox; form-action 'none'; frame-ancestors 'none'")
 		h.Set("Referrer-Policy", "no-referrer")
 		h.Set("Cache-Control", "no-store")
-		r.Body = http.MaxBytesReader(w, r.Body, maxBody)
+		// Uploads set their own, larger limit (upload.go).
+		if r.Method != http.MethodPost || r.URL.Path != "/api/assets" {
+			r.Body = http.MaxBytesReader(w, r.Body, maxBody)
+		}
 		next.ServeHTTP(w, r)
 	})
 }

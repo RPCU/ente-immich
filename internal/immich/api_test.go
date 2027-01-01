@@ -270,24 +270,6 @@ func TestRequestsPerKeyAreCapped(t *testing.T) {
 	}
 }
 
-func TestWritesAreRefused(t *testing.T) {
-	f := setup(t)
-	a := AssetID(f.ids["a"])
-	for _, r := range [][2]string{
-		{"PUT", "/api/assets/" + a},
-		{"POST", "/api/assets"},
-		{"DELETE", "/api/assets"},
-		{"PATCH", "/api/albums/x"},
-		{"PUT", "/api/albums/x/assets"},
-		{"POST", "/api/albums"},
-	} {
-		res, body := f.do(t, r[0], r[1], f.keyAna, map[string]any{})
-		if res.StatusCode != 403 || !strings.Contains(string(body), "read-only bridge") {
-			t.Errorf("%s %s: %d %s", r[0], r[1], res.StatusCode, body)
-		}
-	}
-}
-
 func TestOnlyTheAPIIsServed(t *testing.T) {
 	f := setup(t)
 	for _, p := range []string{"/", "/login", "/callback", "/static/app.css", "/link"} {

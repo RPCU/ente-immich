@@ -10,6 +10,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -90,6 +91,11 @@ type Museum struct {
 	files        map[int64]map[int64]*file // collection → file id → file
 	loggedOut    map[string]bool
 	storageCalls []string
+	// calls records museum requests after login ("METHOD /path");
+	// uploads are the objects put through upload addresses.
+	calls   []string
+	uploads map[string]upload
+	trashed map[int64]bool
 }
 
 type srpSession struct {
@@ -103,7 +109,7 @@ func New() *Museum {
 		PageSize: 2, clock: 1_700_000_000_000_000, nextID: 1000,
 		accounts: map[string]*Account{}, tokens: map[string]*Account{}, srpSessions: map[string]srpSession{},
 		twoFactor: map[string]*Account{}, collections: map[int64]*Collection{}, files: map[int64]map[int64]*file{},
-		loggedOut: map[string]bool{},
+		loggedOut: map[string]bool{}, uploads: map[string]upload{}, trashed: map[int64]bool{},
 	}
 	m.Server = httptest.NewServer(http.HandlerFunc(m.serveMuseum))
 	m.Storage = httptest.NewTLSServer(http.HandlerFunc(m.serveStorage))
@@ -275,12 +281,16 @@ func (m *Museum) Collection(name string) *Collection {
 	return nil
 }
 
-// Share shares a collection with another account.
-func (m *Museum) Share(c *Collection, with *Account) {
+// Share shares a collection with another account, as a viewer.
+func (m *Museum) Share(c *Collection, with *Account) { m.ShareAs(c, with, "VIEWER") }
+
+// ShareAs shares a collection with another account with a role (VIEWER,
+// COLLABORATOR, ADMIN).
+func (m *Museum) ShareAs(c *Collection, with *Account, role string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	owned := c.byViewer[c.Owner.ID]
-	owned.Sharees = append(owned.Sharees, ente.CollectionUser{ID: with.ID, Email: with.Email})
+	owned.Sharees = append(owned.Sharees, ente.CollectionUser{ID: with.ID, Email: with.Email, Role: role})
 	owned.UpdationTime = m.tick()
 	c.byViewer[c.Owner.ID] = owned
 	shared := owned
@@ -474,7 +484,9 @@ func (m *Museum) serveMuseum(w http.ResponseWriter, r *http.Request) {
 	defer m.mu.Unlock()
 	var body map[string]string
 	if r.Method == http.MethodPost && r.Body != nil {
-		_ = json.NewDecoder(r.Body).Decode(&body)
+		raw, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(raw, &body)
+		r.Body = io.NopCloser(bytes.NewReader(raw))
 	}
 	switch {
 	case r.URL.Path == "/users/srp/attributes":
@@ -570,6 +582,7 @@ func (m *Museum) servePrivate(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"message": "invalid token"})
 		return
 	}
+	m.calls = append(m.calls, r.Method+" "+r.URL.Path)
 	q := r.URL.Query()
 	since, _ := strconv.ParseInt(q.Get("sinceTime"), 10, 64)
 	switch {
@@ -624,11 +637,17 @@ func (m *Museum) servePrivate(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, http.StatusOK, map[string]string{"url": fmt.Sprintf("%s/%s/%d?X-Amz-Signature=sekrit", base, kind, id)})
 	default:
-		writeJSON(w, http.StatusNotFound, nil)
+		if !m.serveWrites(w, r, a) {
+			writeJSON(w, http.StatusNotFound, nil)
+		}
 	}
 }
 
 func (m *Museum) serveStorage(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodPut {
+		m.serveUpload(w, r)
+		return
+	}
 	m.mu.Lock()
 	m.storageCalls = append(m.storageCalls, r.URL.Path+" "+r.Header.Get("Range"))
 	parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")

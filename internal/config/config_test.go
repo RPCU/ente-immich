@@ -11,7 +11,7 @@ const sealKey = "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=" // 32 bytes
 
 func TestLoad(t *testing.T) {
 	c, err := Load(env(map[string]string{
-		"ENTE_IMMICH_PUBLIC_URL":         "https://photos-link.rpcu.io/",
+		"ENTE_IMMICH_PUBLIC_URL":         "https://photos-code.rpcu.io/",
 		"ENTE_IMMICH_OIDC_CLIENT_ID":     "id",
 		"ENTE_IMMICH_OIDC_CLIENT_SECRET": "secret",
 		"ENTE_IMMICH_DATABASE_URL":       "postgresql://u:p@db:5432/d?sslmode=verify-full&sslrootcert=/etc/ca.crt",
@@ -20,7 +20,7 @@ func TestLoad(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c.Issuer != DefaultIssuer || c.PublicURL != "https://photos-link.rpcu.io" || c.Port != "8080" || c.APIPort != "8081" ||
+	if c.Issuer != DefaultIssuer || c.PublicURL != "https://photos-code.rpcu.io" || c.BasePath != "/apps" || c.Port != "8080" || c.APIPort != "8081" ||
 		c.EnteAPI != DefaultEnteAPI || c.ImmichURL != DefaultImmichURL || len(c.SealKey) != 32 ||
 		len(c.StorageHosts) != 1 || c.StorageHosts[0] != "photos-s3.rpcu.io" || c.APIPublicURL != DefaultAPIPublicURL ||
 		len(c.TrustedProxies) != 0 || !strings.Contains(c.DatabaseURL, "sslrootcert=/etc/ca.crt") {
@@ -110,5 +110,27 @@ func TestLoadTrustedProxies(t *testing.T) {
 	m["ENTE_IMMICH_TRUSTED_PROXIES"], m["ENTE_IMMICH_API_PUBLIC_URL"] = "", "http://api.example"
 	if _, err := Load(env(m)); err == nil || !strings.Contains(err.Error(), "API_PUBLIC_URL") {
 		t.Errorf("http API address accepted: %v", err)
+	}
+}
+
+func TestLoadBasePath(t *testing.T) {
+	base := map[string]string{
+		"ENTE_IMMICH_PUBLIC_URL": "https://code.example", "ENTE_IMMICH_OIDC_CLIENT_ID": "id", "ENTE_IMMICH_OIDC_CLIENT_SECRET": "s",
+		"ENTE_IMMICH_DATABASE_URL": "postgres://db", "ENTE_IMMICH_SEAL_KEY": sealKey,
+	}
+	for path, ok := range map[string]bool{"/apps": true, "/apps/": true, "/my-apps/v2": true, "apps": false, "/Apps": false, "/a//b": false, "/a b": false, "/a?x": false} {
+		base["ENTE_IMMICH_BASE_PATH"] = path
+		c, err := Load(env(base))
+		if (err == nil) != ok {
+			t.Errorf("%q: %v", path, err)
+		}
+		if ok && c.BasePath != strings.TrimRight(path, "/") {
+			t.Errorf("%q: got %q", path, c.BasePath)
+		}
+	}
+	delete(base, "ENTE_IMMICH_BASE_PATH")
+	base["ENTE_IMMICH_PUBLIC_URL"] = "https://code.example/apps"
+	if _, err := Load(env(base)); err == nil || !strings.Contains(err.Error(), "host only") {
+		t.Errorf("a path in PUBLIC_URL was accepted: %v", err)
 	}
 }

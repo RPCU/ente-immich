@@ -1,6 +1,8 @@
-// Package server serves the setup page: sign in with RPCU, connect your
-// Ente account with its master password, get an API key for Immich apps.
-// It never serves /api: that is the other port's.
+// Package server serves the setup page ("Other apps" in the RPCU Photos
+// account): sign in with RPCU, connect your Ente account with its master
+// password, get an API key for Immich apps. Everything lives under
+// cfg.BasePath (the host's / is ente-code's sign-in code page); it never
+// serves /api: that is the other port's.
 package server
 
 import (
@@ -108,25 +110,27 @@ func New(cfg config.Config, log *slog.Logger, a Authenticator, l Linker, s store
 	}, nil
 }
 
-// Handler routes the requests.
+// Handler routes the requests: the page under the base path, and /healthz.
+// Anything else is not found.
 func (s *Server) Handler() http.Handler {
 	static, err := fs.Sub(web.FS, "static")
 	if err != nil {
 		panic(err)
 	}
+	b := s.cfg.BasePath
 	mux := http.NewServeMux()
-	mux.Handle("GET /static/", http.StripPrefix("/static/", http.FileServerFS(static)))
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
-	mux.HandleFunc("GET /{$}", s.home)
-	mux.HandleFunc("GET /login", s.login)
-	mux.HandleFunc("GET /callback", s.callback)
-	mux.HandleFunc("POST /link", s.withSession(s.link))
-	mux.HandleFunc("POST /link/code", s.withSession(s.linkCode))
-	mux.HandleFunc("POST /link/cancel", s.withSession(s.linkCancel))
-	mux.HandleFunc("POST /key", s.withSession(s.newKey))
-	mux.HandleFunc("POST /unlink", s.withSession(s.unlink))
-	// The API lives on the other port only.
-	mux.HandleFunc("/api/", http.NotFound)
+	mux.Handle("GET "+b+"/static/", http.StripPrefix(b+"/static/", http.FileServerFS(static)))
+	mux.HandleFunc("GET "+b, s.home)
+	mux.HandleFunc("GET "+b+"/{$}", func(w http.ResponseWriter, r *http.Request) { http.Redirect(w, r, b, http.StatusMovedPermanently) })
+	mux.HandleFunc("GET "+b+"/login", s.login)
+	mux.HandleFunc("GET "+b+"/callback", s.callback)
+	mux.HandleFunc("POST "+b+"/link", s.withSession(s.link))
+	mux.HandleFunc("POST "+b+"/link/code", s.withSession(s.linkCode))
+	mux.HandleFunc("POST "+b+"/link/cancel", s.withSession(s.linkCancel))
+	mux.HandleFunc("POST "+b+"/key", s.withSession(s.newKey))
+	mux.HandleFunc("POST "+b+"/unlink", s.withSession(s.unlink))
+	mux.HandleFunc("/", http.NotFound)
 	return headers(mux)
 }
 
@@ -225,12 +229,15 @@ type page struct {
 	// PublicURL is for apps outside RPCU (TREK…), InternalURL for Dawarich.
 	PublicURL   string
 	InternalURL string
+	// Base is the page's path (links, forms, files).
+	Base string
 }
 
 func (s *Server) render(w http.ResponseWriter, status int, p page) {
 	if p.Title == "" {
-		p.Title = "Ente photos in other apps"
+		p.Title = "Other apps"
 	}
+	p.Base = s.cfg.BasePath
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(status)
 	if err := s.tmpl.ExecuteTemplate(w, "page.html", p); err != nil {
@@ -302,8 +309,8 @@ func (s *Server) callback(w http.ResponseWriter, r *http.Request) {
 		s.render(w, http.StatusInternalServerError, page{Title: "Something broke", Problem: "Something went wrong on our side."})
 		return
 	}
-	// Always home: nothing from the request picks where to go.
-	http.Redirect(w, r, "/", http.StatusSeeOther)
+	// Always the page: nothing from the request picks where to go.
+	http.Redirect(w, r, s.cfg.BasePath, http.StatusSeeOther)
 }
 
 // normalize is how Ente stores emails: trimmed, lower case.

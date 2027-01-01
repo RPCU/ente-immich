@@ -1,21 +1,25 @@
 # ente-immich
 
-A read-only bridge that answers the Immich API from people's Ente Photos
-libraries, so apps made for Immich work with RPCU Photos (photos.rpcu.io):
+A bridge that answers the Immich API from people's Ente Photos libraries,
+so apps made for Immich work with RPCU Photos (photos.rpcu.io):
 **Dawarich** (photos on the map), **TREK** (photos in trips), photo frames
-(immich-kiosk, ImmichFrame) and others. Nothing changes in Ente, Dawarich or
-TREK: the bridge looks like an Immich server to them.
+(immich-kiosk, ImmichFrame), Immich uploaders and others. It reads, and
+makes the changes Ente can make (upload, favourite, archive, edit, albums,
+move to trash); it never deletes anything for good. Nothing changes in Ente,
+Dawarich or TREK: the bridge looks like an Immich server to them.
 
-- **Setup page** (port 8080, `https://photos-link.rpcu.io`): sign in with
-  RPCU (Zitadel), type your Ente master password once, get an API key.
+- **Setup page** (port 8080, `https://photos-code.rpcu.io/apps`): the
+  "Other apps" tab of the RPCU Photos account, next to ente-code's
+  "Sign-in codes" at `/` of the same host. Sign in with RPCU (Zitadel), type
+  your Ente master password once, get an API key.
 - **Immich API** (port 8081): `http://ente-immich.ente.svc:8081` inside the
-  cluster (Dawarich), and `https://photos-immich.rpcu.io` from outside
-  (TREK), a host of its own so the API never shares an origin with the
-  setup page.
+  cluster (Dawarich), and `https://photos-api.rpcu.io/immich` from outside
+  (TREK; the gateway strips `/immich`), a host of its own so the API never
+  shares an origin with the setup page.
 
 ## Connecting
 
-1. Open `https://photos-link.rpcu.io` and sign in with RPCU. Your Ente account
+1. Open `https://photos-code.rpcu.io/apps` and sign in with RPCU. Your Ente account
    is the one with your RPCU account's (verified) email: it is not a field.
 2. Type your Ente master password and press **Connect**. If the account has an
    authenticator app as second factor, the next screen asks only for the code.
@@ -24,10 +28,11 @@ TREK: the bridge looks like an Immich server to them.
    than 1 GiB (memory × passes above 4 GiB, or more than 16 passes).
 3. Copy the API key (shown once) and the address into the app:
    - Dawarich: Settings → Integrations → Immich, `http://ente-immich.ente.svc:8081`.
-   - TREK: Settings → Photo providers → Immich, `https://photos-immich.rpcu.io`.
+   - TREK: Settings → Photo providers → Immich, `https://photos-api.rpcu.io/immich`.
    - Other Immich apps: the address as server URL, the key as API key.
 
-The page then shows the connection (since when, photos, last read) with
+The page then shows the connection (since when, photos, last read), says in
+plain words what the key allows (see, change, never delete for good) with
 **New key** (the old key stops working at once) and **Disconnect**.
 
 ## Endpoints
@@ -55,7 +60,15 @@ of Immich 1.133 and later.
 | `GET /api/albums/statistics` | clients | `owned`, `shared`, `notShared` |
 | `GET /api/map/markers` | map views | located photos: `isArchived`, `isFavorite`, `fileCreatedAfter/Before` |
 | `GET /api/people` | clients | always empty (stub, see below) |
-| any `POST`/`PUT`/`PATCH`/`DELETE` elsewhere | uploads, edits | `403 {"message":"read-only bridge"}` |
+| `POST /api/assets` (multipart `assetData` + `fileCreatedAt`, `fileModifiedAt`, `filename`, `isFavorite`, `visibility`) | uploaders, mobile apps | encrypted like Ente's apps into the person's Uncategorized; `201 {id, status:"created"}`, or `200 {id, status:"duplicate"}` when the same content (Ente's BLAKE2b hash) is already theirs. Date and place from the JPEG's EXIF when present. Up to 4 GiB (413 above) |
+| `POST /api/assets/bulk-upload-check`, `POST /api/assets/exist` | uploaders | everything accepted / nothing exists (Ente has no SHA-1 or device ids); duplicates are caught on upload |
+| `PUT /api/assets/{id}`, `PUT /api/assets` (`ids`) | clients | `isFavorite` (Ente's Favorites, made if missing), `visibility` `archive`/`timeline` (or `isArchived`), `dateTimeOriginal`, `latitude`+`longitude`, `description`; own photos only (403 for others'). The single form answers the asset, the bulk one 204 |
+| `DELETE /api/assets` (`ids`, `force`) | clients | moves own photos to Ente's trash (restorable there). `force` is ignored: the bridge never deletes for good |
+| `POST /api/albums` (`albumName`, `description`, `assetIds`) | clients | a new album with the person's own photos; `albumUsers` refused (share in RPCU Photos) |
+| `PATCH /api/albums/{id}` | clients | `albumName`, `description`; the owner only |
+| `DELETE /api/albums/{id}` | clients | the album goes, its photos stay (moved to another of the owner's collections, Uncategorized at worst); the owner only |
+| `PUT`, `DELETE /api/albums/{id}/assets` (`ids`) | clients | add own photos (album owner, collaborator or admin), remove without deleting; per asset `{id, success, error}` with `duplicate`, `no_permission`, `not_found` |
+| anything else under `/api` | | `404 {"message":"Not supported by the Ente bridge"}` |
 
 Ids are UUID-shaped (`00000000-0000-4000-8000-<hex Ente id>` for assets,
 `…-a000-…` albums, `…-b000-…` users), since some clients parse them as UUIDs.
@@ -64,19 +77,42 @@ Ids are UUID-shaped (`00000000-0000-4000-8000-<hex Ente id>` for assets,
 them on devices and keeps them encrypted in a form the bridge doesn't read),
 places (`city`/`state`/`country`: Ente does no reverse geocoding on the
 server), camera EXIF, thumbhash, file sizes, live photo videos
-(`livePhotoVideoId` is null; the original is the still image), trash,
-shared links, partners, memories, tags, uploads and every write.
+(`livePhotoVideoId` is null; the original is the still image), the trash
+(restoring and emptying are done in RPCU Photos), hidden and locked photos,
+sharing, shared links, partners, memories, tags, stacks, ratings and live
+photo uploads. Uploaded HEIC, AVIF, RAW and videos get a neutral placeholder
+thumbnail (no ffmpeg or libheif in the bridge; Ente's apps may make a real
+one later), JPEG/PNG/GIF/WebP a real one (720 px, like Ente's).
 
 ## Security model
 
-- **Connecting gives the bridge read access to your library.** With your
-  master password it logs in like an Ente app (SRP: the password never leaves
-  the bridge), decrypts your keys and keeps a session. Until you disconnect,
-  the bridge can read your photos, and albums shared with you, to answer the
-  apps holding your API key. The code never writes to Ente, but the stored
-  session token is a full Ente session: whoever holds it (and your keys)
-  could also change or delete your Ente data. That is why it is sealed, and
-  why Disconnect logs it out on museum.
+- **Connecting gives the bridge read and write access to your library.**
+  With your master password it logs in like an Ente app (SRP: the password
+  never leaves the bridge), decrypts your keys and keeps a session. Until
+  you disconnect, apps holding your API key can read your photos (and
+  albums shared with you) and change them: upload, favourite, archive, edit
+  date/place/description, make and edit albums, move to the trash. The API
+  key is the protection: anyone with it can do all that.
+- **Nothing is deleted for good.** Deleting moves photos to Ente's trash
+  (`POST /files/trash`), whatever `force` says; the client has no call to
+  museum's `/trash/delete` or `/trash/empty`, and deletes albums only with
+  `keepFiles=true` after moving the owner's photos to another of their
+  collections. Tests check no permanent delete is ever sent. The stored
+  session token is still a full Ente session: whoever holds it (and your
+  keys) could delete your data with another client. That is why it is
+  sealed, and why Disconnect logs it out on museum.
+- **Writes stay in the caller's library**: an id they can't see answers 404
+  (nothing reaches museum); a photo or album they see but don't own answers
+  403 (museum's own rules apply too: only owners edit photos and albums,
+  collaborators add their own photos).
+- **Uploads**: at most 4 GiB each (413 above), 2 at once per key and 4 in
+  all; read as they arrive (the read deadline moves on with each read, so a
+  stalled upload is dropped after a minute) and encrypted on the way in
+  into a temporary file in `ENTE_IMMICH_UPLOAD_DIR` (only ciphertext touches
+  the disk; the file is unlinked at once and removed after). Images are
+  decoded for a thumbnail only up to 64 MiB and 50 megapixels, two at a
+  time. Uploads go only to museum's presigned addresses on
+  `ENTE_IMMICH_STORAGE_HOSTS`, with the Content-MD5 they were signed for.
 - **Stored** (own Postgres database `ente_immich`): your RPCU subject and
   email, your Ente session token and keys sealed with XChaCha20-Poly1305
   (`ENTE_IMMICH_SEAL_KEY`, random nonce, your subject as associated data so
@@ -96,9 +132,10 @@ shared links, partners, memories, tags, uploads and every write.
   spot a leaked one), shown once, one per person. Sent as `x-api-key`, or
   `?key=`/`?apiKey=` for photo frames that only take a URL (request logs never
   contain query strings).
-- **Exposure**: the API is public at `https://photos-immich.rpcu.io` (its own
-  host); the setup page at `https://photos-link.rpcu.io`. Port 8080 never
-  serves `/api`; port 8081 serves nothing but `/api` and `/healthz`.
+- **Exposure**: the API is public at `https://photos-api.rpcu.io/immich` (its
+  own host); the setup page at `https://photos-code.rpcu.io/apps`. Port 8080
+  serves nothing but `ENTE_IMMICH_BASE_PATH` (`/apps`) and `/healthz`, never
+  `/api`; port 8081 serves nothing but `/api` and `/healthz`.
   - A valid key is looked up first and is never slowed by others' failures.
     Wrong keys: 10 a minute per client address, then 429; past 50 a second
     from everyone together, each wrong attempt waits up to a second (slows a
@@ -109,8 +146,8 @@ shared links, partners, memories, tags, uploads and every write.
     `X-Forwarded-For` is ignored.
   - Per key: 1200 requests a minute and 8 at once (then 429 for that key).
     In-memory media work (thumbnails ≤ 2 MiB, live photos) runs 16 at a time.
-    Bodies ≤ 64 KiB, pages ≤ 1000 items and page numbers ≤ 1,000,000,
-    `albumIds` ≤ 100.
+    Bodies ≤ 64 KiB (uploads: see above), pages ≤ 1000 items and page
+    numbers ≤ 1,000,000, `albumIds` ≤ 100, ≤ 1000 ids per write.
   - Every lookup goes through the caller's own library: another person's
     photo or album id answers 404, the same as one that doesn't exist.
   - Content types: media is served for display only as JPEG, PNG, WebP, GIF,
@@ -132,15 +169,18 @@ shared links, partners, memories, tags, uploads and every write.
   required; login and session cookies `__Host-`, `Path=/`, `Secure`,
   `HttpOnly`, `SameSite=Lax`, sealed with a key that lives in memory; a CSRF
   token in every form; 5 connection attempts per person per 15 minutes;
-  strict CSP (no inline script: the copy buttons are `/static/copy.js`), no
-  framing, `no-store`.
+  strict CSP (no inline script: the copy buttons are `/apps/static/copy.js`),
+  no framing, `no-store`. Its cookies (`__Host-ente-immich`,
+  `__Host-ente-immich-login`) don't collide with ente-code's
+  (`__Secure-ente-code-login`, `Path=/callback`) on the shared host.
 - **Revoking**: *New key* stops the old key at once. *Disconnect* deletes the
   sealed secrets and the key and logs the bridge's Ente session out on museum,
   so the token dies too. Ending the session in Ente (or changing the
   password) also stops the bridge: apps then get 401 "connect again".
 - **Residual risks**: someone with the bridge's memory, or its database *and*
   seal key, holds connected people's Ente sessions (read and write). A
-  leaked API key reads that person's library until it is replaced. Photos are
+  leaked API key reads and changes that person's library (everything it
+  deletes stays restorable in the trash) until it is replaced. Photos are
   decrypted in the bridge to serve them (Ente's end-to-end encryption does
   not cover what the apps receive). Rate limits live in memory: run one
   replica. Logs hold the Zitadel `sub`, routes and statuses, never keys,
@@ -152,11 +192,13 @@ shared links, partners, memories, tags, uploads and every write.
 | --- | --- | --- |
 | `ENTE_IMMICH_LISTEN_PORT` | `8080` | setup page |
 | `ENTE_IMMICH_API_PORT` | `8081` | Immich API |
-| `ENTE_IMMICH_PUBLIC_URL` | required | the setup page, `https://photos-link.rpcu.io` |
-| `ENTE_IMMICH_API_PUBLIC_URL` | `https://photos-immich.rpcu.io` | the API's outside address, shown to people for TREK and other outside apps |
+| `ENTE_IMMICH_PUBLIC_URL` | required | the setup page's host only, `https://photos-code.rpcu.io` |
+| `ENTE_IMMICH_BASE_PATH` | `/apps` | the page's path on that host: every page, file, form and the sign-in callback live under it |
+| `ENTE_IMMICH_API_PUBLIC_URL` | `https://photos-api.rpcu.io/immich` | the API's outside address, shown to people for TREK and other outside apps |
+| `ENTE_IMMICH_UPLOAD_DIR` | system temp dir | where uploads are spooled (encrypted) while stored: give it room for 4 × 4 GiB, e.g. an `emptyDir` with a `sizeLimit` when the root file system is read-only |
 | `ENTE_IMMICH_TRUSTED_PROXIES` | empty | CIDR ranges of the gateway, whose `X-Forwarded-For` is believed; empty: ignored |
 | `ENTE_IMMICH_OIDC_ISSUER` | RPCU's Zitadel | |
-| `ENTE_IMMICH_OIDC_CLIENT_ID`, `_SECRET` | required | redirect URI `<PUBLIC_URL>/callback` |
+| `ENTE_IMMICH_OIDC_CLIENT_ID`, `_SECRET` | required | redirect URI `<PUBLIC_URL><BASE_PATH>/callback` (`https://photos-code.rpcu.io/apps/callback`) |
 | `ENTE_IMMICH_DATABASE_URL` | required | e.g. `postgresql://ente_immich:…@ente-postgres-rw:5432/ente_immich?sslmode=verify-full&sslrootcert=/etc/ente-postgres-ca/ca.crt`; table `links` is created at start |
 | `ENTE_IMMICH_SEAL_KEY` | required | base64 of 32 random bytes (`openssl rand -base64 32`); changing it means everyone connects again |
 | `ENTE_IMMICH_ENTE_API` | `http://ente-museum.ente.svc:8080` | museum |
@@ -166,7 +208,9 @@ shared links, partners, memories, tags, uploads and every write.
 Memory: Ente's key derivation can use up to 1 GiB for accounts with
 "sensitive" parameters; logins run one at a time. The photo list of each
 connected person is kept in memory (about a kilobyte per photo) and refreshed
-after 5 minutes. The database needs no backup: people can connect again.
+after 5 minutes, and right after each write. A thumbnail being made can
+take up to 200 MB for a 50 MP photo (two at a time). The database needs no
+backup: people can connect again.
 
 ## Development
 
@@ -175,7 +219,10 @@ devenv shell -- bash -c 'gofumpt -l . && golines --max-len=160 --dry-run . && go
 ```
 
 Tests run against `internal/fakemuseum`, a museum and storage that encrypt
-like Ente's apps (SRP with go-srp's server side). `internal/immich/testdata`
+like Ente's apps (SRP with go-srp's server side) and apply museum's rules to
+writes (ownership, roles, magic metadata versions, uploads signed for a
+length and MD5, albums deleted only when empty); it records every call, so
+tests check that nothing is ever deleted for good. `internal/immich/testdata`
 holds each endpoint's expected answer; `go test ./internal/immich -update`
 rewrites them after a deliberate change.
 
