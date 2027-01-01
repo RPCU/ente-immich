@@ -128,6 +128,16 @@ func TestUploadEndToEnd(t *testing.T) {
 	noPermanentDeletes(t, f.m)
 }
 
+// A hidden photo is never revealed: uploading its content again makes a new
+// copy instead of answering "duplicate" with the hidden photo's id.
+func TestUploadDuplicateOfHiddenPhoto(t *testing.T) {
+	f := setup(t)
+	res, up := f.uploadFile(t, f.keyAna, "again.jpg", hiddenPhoto, nil)
+	if res.StatusCode != http.StatusCreated || up.Status != "created" || up.ID == AssetID(f.ids["h"]) {
+		t.Fatalf("%d %+v (hidden id %s)", res.StatusCode, up, AssetID(f.ids["h"]))
+	}
+}
+
 func TestUploadLargeVideoFavoriteArchived(t *testing.T) {
 	f := setup(t)
 	video := make([]byte, 9<<20+123) // three chunks

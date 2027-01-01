@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/kong/go-srp"
+	"golang.org/x/crypto/blake2b"
 	"golang.org/x/crypto/nacl/box"
 	"golang.org/x/crypto/nacl/secretbox"
 
@@ -332,6 +333,11 @@ func (m *Museum) AddFile(c *Collection, spec FileSpec) int64 {
 	}
 	if spec.Video {
 		meta["duration"] = 12
+	}
+	if spec.Content != nil && !spec.Live {
+		// Ente's content hash: base64 BLAKE2b-512 of the file.
+		sum := blake2b.Sum512(spec.Content)
+		meta["hash"] = base64.StdEncoding.EncodeToString(sum[:])
 	}
 	metaJSON, _ := json.Marshal(meta)
 	encMeta, metaHeader := Stream(metaJSON, key)

@@ -19,8 +19,11 @@ const (
 	uploadSlots   = 4
 	// formOverhead is what an upload request may hold besides the file.
 	formOverhead = 1 << 20
-	// idleRead is how long an upload may send nothing before it is dropped.
+	// idleRead is how long an upload may send nothing before it is dropped;
+	// after the first minute it must also average minRate, so a trickle can't
+	// hold one of the few upload slots for the gateway's whole hour.
 	idleRead = time.Minute
+	minRate  = 32 << 10 // bytes a second
 	// commitTime is how long encrypting and storing a spooled file may take.
 	commitTime = 30 * time.Minute
 	// maxField bounds a form field, maxFields their number.
@@ -165,6 +168,8 @@ func (a *API) uploadFailed(w http.ResponseWriter, r *http.Request, c caller, err
 	switch {
 	case errors.Is(err, library.ErrTooLarge), errors.As(err, &tooBig):
 		writeJSON(w, http.StatusRequestEntityTooLarge, message("The file is too large: the bridge takes up to 4 GiB"))
+	case errors.Is(err, errTooSlow):
+		writeJSON(w, http.StatusRequestTimeout, message("The upload was too slow (under 32 KiB/s): try again on a better connection"))
 	case errors.Is(err, library.ErrEmpty):
 		writeJSON(w, http.StatusBadRequest, message("The file is empty"))
 	case err == nil, errors.Is(err, multipart.ErrMessageTooLarge), errors.Is(err, io.ErrUnexpectedEOF):
@@ -177,13 +182,29 @@ func (a *API) uploadFailed(w http.ResponseWriter, r *http.Request, c caller, err
 // idleReader pushes the read deadline back on every read: an upload may
 // take long, but may not stall.
 type idleReader struct {
-	r  io.Reader
-	rc *http.ResponseController
+	r     io.Reader
+	rc    *http.ResponseController
+	start time.Time
+	n     int64
 }
 
+// errTooSlow drops an upload sent slower than minRate.
+var errTooSlow = errors.New("upload too slow")
+
 func (i *idleReader) Read(p []byte) (int, error) {
-	_ = i.rc.SetReadDeadline(time.Now().Add(idleRead))
-	return i.r.Read(p)
+	now := time.Now()
+	if i.start.IsZero() {
+		i.start = now
+	}
+	if el := now.Sub(i.start); el > idleRead && float64(i.n) < minRate*el.Seconds() {
+		return 0, errTooSlow
+	}
+	if i.rc != nil {
+		_ = i.rc.SetReadDeadline(now.Add(idleRead))
+	}
+	n, err := i.r.Read(p)
+	i.n += int64(n)
+	return n, err
 }
 
 func (a *API) enterUpload(subject string) bool {

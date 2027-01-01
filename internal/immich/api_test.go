@@ -28,6 +28,9 @@ var update = flag.Bool("update", false, "rewrite the golden files in testdata")
 
 func ptr[T any](v T) *T { return &v }
 
+// hiddenPhoto is the content of ana's hidden photo "h".
+var hiddenPhoto = fakemuseum.JPEG(64, 48, false)
+
 func day(d int) time.Time { return time.Date(2024, 5, d, 12, 0, 0, 0, time.UTC) }
 
 type fixture struct {
@@ -65,7 +68,7 @@ func setup(t *testing.T) *fixture {
 	})
 	f.ids["b"] = m.AddFile(camera, fakemuseum.FileSpec{Name: "b.mov", Taken: day(3), Video: true, Content: []byte("0123456789movie")})
 	f.ids["c"] = m.AddFile(archived, fakemuseum.FileSpec{Name: "c.jpg", Taken: day(2)})
-	f.ids["h"] = m.AddFile(hidden, fakemuseum.FileSpec{Name: "h.jpg", Taken: day(4)})
+	f.ids["h"] = m.AddFile(hidden, fakemuseum.FileSpec{Name: "h.jpg", Taken: day(4), Content: hiddenPhoto})
 	f.ids["bo"] = m.AddFile(trip, fakemuseum.FileSpec{Name: "bo.jpg", Taken: time.Date(2024, 6, 1, 8, 0, 0, 0, time.UTC), Lat: ptr(35.6), Lng: ptr(139.7)})
 	f.ids["bo-own"] = m.AddFile(m.AddCollection(bo, "Bo's camera", fakemuseum.CollectionOptions{}), fakemuseum.FileSpec{Name: "secret.jpg", Taken: day(7)})
 	m.AddTo(favorites, f.ids["a"])

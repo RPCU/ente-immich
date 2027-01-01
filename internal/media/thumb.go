@@ -24,15 +24,55 @@ const (
 	ThumbSize = 720
 	// thumbQuality is Ente's starting JPEG quality (0.7).
 	thumbQuality = 70
-	// maxDecodeBytes and maxPixels bound what is decoded for a thumbnail:
+	// maxDecodeBytes bounds the file decoded for a thumbnail, maxDecodeMemory
+	// what decoding it may take (estimated from its header, see decodeCost):
 	// larger images get the placeholder instead of the memory.
-	maxDecodeBytes = 64 << 20
-	maxPixels      = 50_000_000
+	maxDecodeBytes  = 64 << 20
+	maxDecodeMemory = 200 << 20
 )
 
-// decoding bounds how many images are decoded at once (a 50 MP photo
-// takes 75 to 200 MB while it is).
-var decoding = make(chan struct{}, 2)
+// decoding makes images decode one at a time: with maxDecodeMemory, the pod
+// never holds more than ~200 MB for thumbnails, beside Ente's Argon2 at login.
+var decoding = make(chan struct{}, 1)
+
+// decodeCost estimates the bytes Go's decoders allocate for an image, from
+// its header: 16-bit PNGs take 8 bytes a pixel, progressive JPEGs keep every
+// DCT coefficient as int32 (up to 12 bytes a pixel) beside the image.
+func decodeCost(cfg image.Config, format string, progressive bool) int64 {
+	px := int64(cfg.Width) * int64(cfg.Height)
+	perPixel := int64(4)
+	switch cfg.ColorModel {
+	case color.RGBA64Model, color.NRGBA64Model, color.Gray16Model, color.Alpha16Model:
+		perPixel = 8
+	}
+	if format == "jpeg" && progressive {
+		perPixel = 16
+	}
+	return px * perPixel
+}
+
+// jpegProgressive says a JPEG's header (the bytes image.DecodeConfig read)
+// has a progressive frame marker (SOF2, or SOF6/SOF10/SOF14) before its data.
+func jpegProgressive(hdr []byte) bool {
+	for i := 2; i+4 <= len(hdr); {
+		if hdr[i] != 0xFF {
+			return false
+		}
+		m := hdr[i+1]
+		switch m {
+		case 0xC2, 0xC6, 0xCA, 0xCE:
+			return true
+		case 0xC0, 0xC1, 0xC3, 0xC5, 0xC7, 0xC9, 0xCB, 0xCD, 0xCF, 0xDA:
+			return false
+		case 0xFF:
+			i++
+			continue
+		}
+		i += 2 + int(hdr[i+2])<<8 + int(hdr[i+3])
+	}
+	// Unknown: assume the costly kind.
+	return true
+}
 
 // videoExts are the extensions uploaded as videos (Ente's fileType 1).
 var videoExts = map[string]bool{
@@ -78,8 +118,10 @@ func Thumbnail(head []byte, size int64, open func() (io.Reader, error)) Thumb {
 	if err != nil {
 		return placeholderThumb()
 	}
-	cfg, _, err := image.DecodeConfig(r)
-	if err != nil || cfg.Width <= 0 || cfg.Height <= 0 || cfg.Width*cfg.Height > maxPixels {
+	var hdr bytes.Buffer
+	cfg, format, err := image.DecodeConfig(io.TeeReader(io.LimitReader(r, maxDecodeBytes), &hdr))
+	if err != nil || cfg.Width <= 0 || cfg.Height <= 0 ||
+		decodeCost(cfg, format, format == "jpeg" && jpegProgressive(hdr.Bytes())) > maxDecodeMemory {
 		return placeholderThumb()
 	}
 	if r, err = open(); err != nil {

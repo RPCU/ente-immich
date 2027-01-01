@@ -294,11 +294,16 @@ func (l *Library) createFile(ctx context.Context, nf ente.NewFile, key []byte) (
 	return f.ID, l.refresh(ctx)
 }
 
-// ownHash finds a photo of the person's with this content hash.
+// ownHash finds a photo of the person's with this content hash, among those
+// the bridge shows: a hidden photo is never revealed, not even by its id (the
+// upload then makes a new copy, as Ente's own apps do across hidden).
 func (l *Library) ownHash(h string) int64 {
 	l.mu.RLock()
 	defer l.mu.RUnlock()
 	for id, e := range l.files {
+		if _, shown := l.visible(e); !shown {
+			continue
+		}
 		if e.photo.OwnerID == l.secrets.UserID && e.photo.Hash == h {
 			return id
 		}

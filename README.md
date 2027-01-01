@@ -107,11 +107,14 @@ one later), JPEG/PNG/GIF/WebP a real one (720 px, like Ente's).
   collaborators add their own photos).
 - **Uploads**: at most 4 GiB each (413 above), 2 at once per key and 4 in
   all; read as they arrive (the read deadline moves on with each read, so a
-  stalled upload is dropped after a minute) and encrypted on the way in
+  stalled upload is dropped after a minute, and one averaging under 32 KiB/s
+  after its first minute gets 408) and encrypted on the way in
   into a temporary file in `ENTE_IMMICH_UPLOAD_DIR` (only ciphertext touches
   the disk; the file is unlinked at once and removed after). Images are
-  decoded for a thumbnail only up to 64 MiB and 50 megapixels, two at a
-  time. Uploads go only to museum's presigned addresses on
+  decoded for a thumbnail only up to 64 MiB and an estimated 200 MB of
+  decoding memory (from the header: 16-bit PNGs and progressive JPEGs count
+  more), one at a time; larger ones get the placeholder. A duplicate is
+  only ever matched against photos the bridge shows, never hidden ones. Uploads go only to museum's presigned addresses on
   `ENTE_IMMICH_STORAGE_HOSTS`, with the Content-MD5 they were signed for.
 - **Stored** (own Postgres database `ente_immich`): your RPCU subject and
   email, your Ente session token and keys sealed with XChaCha20-Poly1305
@@ -209,7 +212,7 @@ Memory: Ente's key derivation can use up to 1 GiB for accounts with
 "sensitive" parameters; logins run one at a time. The photo list of each
 connected person is kept in memory (about a kilobyte per photo) and refreshed
 after 5 minutes, and right after each write. A thumbnail being made can
-take up to 200 MB for a 50 MP photo (two at a time). The database needs no
+take up to 200 MB (one at a time). The database needs no
 backup: people can connect again.
 
 ## Development
