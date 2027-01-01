@@ -354,22 +354,30 @@ func (a *API) authed(next handler) http.HandlerFunc {
 		}
 		// Only this key opens the person's Ente secrets; they stay in
 		// memory while the key is used (library.IdleTTL).
-		lib, err := a.libs.Get(link.Subject, store.KeyHash(key), func() (ente.Secrets, error) { return a.store.Unlock(link, key) })
-		if err != nil {
+		lib, err := a.libs.Get(link.Subject, link.KeyHash, func() (ente.Secrets, error) { return a.store.Unlock(link, key) })
+		switch {
+		case errors.Is(err, library.ErrStale):
+			// Disconnect or New key happened while this request opened
+			// the secrets: the key it carries no longer exists.
+			writeJSON(w, http.StatusUnauthorized, message("Invalid API key"))
+			return
+		case err != nil:
 			a.log.Warn("secrets don't open", "sub", link.Subject)
 			writeJSON(w, http.StatusUnauthorized, message(relinkMessage))
 			return
 		}
+		defer a.libs.Release(link.Subject, lib)
+		c := caller{link: link, lib: lib}
 		if err := lib.Fresh(authCtx); err != nil {
-			a.failure(authCtx, w, link, err)
+			a.failure(authCtx, w, c, err)
 			return
 		}
 		// The handler runs on the request's own context: a video may
 		// stream for longer than the lookup was allowed.
 		sw := &statusWriter{ResponseWriter: w}
-		next(sw, r, caller{link: link, lib: lib})
+		next(sw, r, c)
 		if sw.status >= 200 && sw.status < 400 {
-			a.activity.Record(link.Subject, kindOf(r), activity.Via(r.Header.Get("X-Forwarded-For")), r.UserAgent())
+			a.activity.Record(link.Subject, link.KeyHash, kindOf(r), activity.Via(r.Header.Get("X-Forwarded-For")), r.UserAgent())
 		}
 	}
 }
@@ -425,10 +433,15 @@ func (a *API) mediaSlot(w http.ResponseWriter, r *http.Request) (release func(),
 // failure answers an error: 404 for what the person can't see, 401 (and a
 // broken link) when museum refused the token, 502 for the rest. Errors name
 // an API path and status at most, never data.
-func (a *API) failure(ctx context.Context, w http.ResponseWriter, link *store.Link, err error) {
+func (a *API) failure(ctx context.Context, w http.ResponseWriter, c caller, err error) {
+	link := c.link
 	switch {
 	case errors.Is(err, library.ErrNotFound):
 		writeJSON(w, http.StatusNotFound, message("Not found"))
+	case errors.Is(err, library.ErrWiped), errors.Is(err, ente.ErrUnauthorized) && c.lib.Dropped():
+		// The library was dropped (Disconnect, New key) during the
+		// request: nothing is wrong with the link, try again.
+		writeJSON(w, http.StatusServiceUnavailable, message("The connection just changed: try again"))
 	case errors.Is(err, ente.ErrUnauthorized):
 		a.log.Warn("ente refused the token", "sub", link.Subject)
 		if err := a.store.MarkBroken(ctx, link.Subject, link.KeyHash); err != nil {

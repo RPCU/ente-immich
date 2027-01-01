@@ -78,7 +78,7 @@ type Tracker struct {
 	now func() time.Time
 
 	mu      sync.Mutex
-	pending map[string]store.Activity
+	pending map[store.Of]store.Activity
 }
 
 // New makes a tracker.
@@ -86,14 +86,15 @@ func New(now func() time.Time) *Tracker {
 	if now == nil {
 		now = time.Now
 	}
-	return &Tracker{now: now, pending: map[string]store.Activity{}}
+	return &Tracker{now: now, pending: map[store.Of]store.Activity{}}
 }
 
-// Record counts one request of a link's key.
-func (t *Tracker) Record(subject string, kind Kind, via, app string) {
+// Record counts one request of the key with this hash.
+func (t *Tracker) Record(subject string, keyHash []byte, kind Kind, via, app string) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	a := t.pending[subject]
+	of := store.OfKey(subject, keyHash)
+	a := t.pending[of]
 	a.LastUsed, a.Via, a.App = t.now(), via, AppName(app)
 	switch kind {
 	case Read:
@@ -105,22 +106,26 @@ func (t *Tracker) Record(subject string, kind Kind, via, app string) {
 	case Trash:
 		a.Trashed++
 	}
-	t.pending[subject] = a
+	t.pending[of] = a
 }
 
 // Pending is what is counted for a link but not written yet (the page adds
 // it to what the store has).
-func (t *Tracker) Pending(subject string) store.Activity {
+func (t *Tracker) Pending(subject string, keyHash []byte) store.Activity {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	return t.pending[subject]
+	return t.pending[store.OfKey(subject, keyHash)]
 }
 
 // Forget drops a link's unwritten counts (it was replaced or deleted).
 func (t *Tracker) Forget(subject string) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	delete(t.pending, subject)
+	for of := range t.pending {
+		if of.Subject == subject {
+			delete(t.pending, of)
+		}
+	}
 }
 
 // Flush writes the pending counts; on failure they are kept for the next
@@ -128,7 +133,7 @@ func (t *Tracker) Forget(subject string) {
 func (t *Tracker) Flush(ctx context.Context, s store.Store) error {
 	t.mu.Lock()
 	batch := t.pending
-	t.pending = map[string]store.Activity{}
+	t.pending = map[store.Of]store.Activity{}
 	t.mu.Unlock()
 	if len(batch) == 0 {
 		return nil
@@ -136,8 +141,8 @@ func (t *Tracker) Flush(ctx context.Context, s store.Store) error {
 	err := s.AddActivity(ctx, batch)
 	if err != nil {
 		t.mu.Lock()
-		for subject, a := range batch {
-			t.pending[subject] = a.Add(t.pending[subject])
+		for of, a := range batch {
+			t.pending[of] = a.Add(t.pending[of])
 		}
 		t.mu.Unlock()
 	}

@@ -125,13 +125,24 @@ func (p *Postgres) Save(ctx context.Context, subject, email string, s ente.Secre
 	if err != nil {
 		return err
 	}
-	_, err = p.pool.Exec(ctx, `
+	tx, err := p.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, `DELETE FROM tombstones WHERE subject = $1`, subject); err != nil {
+		return err
+	}
+	_, err = tx.Exec(ctx, `
 INSERT INTO links (subject, email, sealed, salt, key_hash) VALUES ($1, $2, $3, $4, $5)
 ON CONFLICT (subject) DO UPDATE SET email = $2, sealed = $3, salt = $4, key_hash = $5, broken = false,
   created_at = now(), updated_at = now(), last_used_at = NULL, last_used_via = '', last_app = '',
   reads = 0, uploads = 0, edits = 0, trashed = 0`,
 		subject, email, sealed, salt, KeyHash(apiKey))
-	return err
+	if err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }
 
 // MarkBroken records that museum refused the person's token.
@@ -142,12 +153,21 @@ func (p *Postgres) MarkBroken(ctx context.Context, subject string, keyHash []byt
 
 // Delete removes everything about the person (tombstones included).
 func (p *Postgres) Delete(ctx context.Context, subject string) error {
-	_, err := p.pool.Exec(ctx, `DELETE FROM links WHERE subject = $1`, subject)
-	return err
+	tx, err := p.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	for _, stmt := range []string{`DELETE FROM links WHERE subject = $1`, `DELETE FROM tombstones WHERE subject = $1`} {
+		if _, err := tx.Exec(ctx, stmt, subject); err != nil {
+			return err
+		}
+	}
+	return tx.Commit(ctx)
 }
 
 // AddActivity implements Store, in one transaction.
-func (p *Postgres) AddActivity(ctx context.Context, by map[string]Activity) error {
+func (p *Postgres) AddActivity(ctx context.Context, by map[Of]Activity) error {
 	if len(by) == 0 {
 		return nil
 	}
@@ -156,7 +176,7 @@ func (p *Postgres) AddActivity(ctx context.Context, by map[string]Activity) erro
 		return err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	for subject, a := range by {
+	for of, a := range by {
 		var last *time.Time
 		if !a.LastUsed.IsZero() {
 			last = &a.LastUsed
@@ -166,7 +186,7 @@ UPDATE links SET reads = reads + $2, uploads = uploads + $3, edits = edits + $4,
   last_used_via = CASE WHEN $6::timestamptz > coalesce(last_used_at, '-infinity') THEN $7 ELSE last_used_via END,
   last_app      = CASE WHEN $6::timestamptz > coalesce(last_used_at, '-infinity') THEN $8 ELSE last_app END,
   last_used_at  = greatest(last_used_at, $6::timestamptz)
-WHERE subject = $1`, subject, a.Reads, a.Uploads, a.Edits, a.Trashed, last, a.Via, a.App)
+WHERE subject = $1 AND key_hash = $9`, of.Subject, a.Reads, a.Uploads, a.Edits, a.Trashed, last, a.Via, a.App, []byte(of.KeyHash))
 		if err != nil {
 			return err
 		}

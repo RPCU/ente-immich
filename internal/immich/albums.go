@@ -41,7 +41,7 @@ func (a *API) album(w http.ResponseWriter, r *http.Request, c caller) {
 	}
 	info, items, err := c.lib.Album(id)
 	if err != nil {
-		a.failure(r.Context(), w, c.link, err)
+		a.failure(r.Context(), w, c, err)
 		return
 	}
 	if without, _ := strconv.ParseBool(r.URL.Query().Get("withoutAssets")); without {

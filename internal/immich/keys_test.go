@@ -2,11 +2,14 @@ package immich
 
 import (
 	"context"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/RPCU/ente-immich/internal/activity"
+	"github.com/RPCU/ente-immich/internal/ente"
+	"github.com/RPCU/ente-immich/internal/library"
 	"github.com/RPCU/ente-immich/internal/store"
 )
 
@@ -49,18 +52,18 @@ func TestActivityCounted(t *testing.T) {
 	f.do(t, "GET", "/api/assets/"+AssetID(f.ids["bo-own"]), f.keyAna, nil) // 400/404: not counted
 	f.clock = f.clock.Add(time.Minute)
 	f.do(t, "GET", "/api/albums", f.keyAna, nil, "User-Agent", "TREK/1.0", "X-Forwarded-For", "203.0.113.9")
-	a := f.act.Pending("sub-ana")
+	a := f.act.Pending("sub-ana", store.KeyHash(f.keyAna))
 	if a.Reads != 3 || a.Edits != 1 || a.Trashed != 1 || a.Uploads != 0 {
 		t.Errorf("counts: %+v", a)
 	}
 	if a.App != "TREK" || a.Via != activity.Internet || !a.LastUsed.Equal(f.clock) {
 		t.Errorf("last use: %+v", a)
 	}
-	if b := f.act.Pending("sub-bo"); b.Reads != 0 {
+	if b := f.act.Pending("sub-bo", store.KeyHash(f.keyBo)); b.Reads != 0 {
 		t.Errorf("bo counted: %+v", b)
 	}
 	f.do(t, "GET", "/api/users/me", f.keyAna, nil)
-	if a := f.act.Pending("sub-ana"); a.Via != activity.Inside {
+	if a := f.act.Pending("sub-ana", store.KeyHash(f.keyAna)); a.Via != activity.Inside {
 		t.Errorf("no X-Forwarded-For: %q", a.Via)
 	}
 }
@@ -82,5 +85,30 @@ func TestExpiredKeyMessage(t *testing.T) {
 	}
 	if _, body := f.do(t, "GET", "/api/users/me", store.NewKey(), nil); !strings.Contains(string(body), `"Invalid API key"`) {
 		t.Errorf("unknown key: %s", body)
+	}
+}
+
+// A library dropped during a request (Disconnect, New key) answers 503
+// "try again" and never marks the link broken, even when museum refuses
+// its token.
+func TestDroppedLibraryIsNotABrokenLink(t *testing.T) {
+	f := setup(t)
+	ctx := context.Background()
+	if res, _ := f.do(t, "GET", "/api/users/me", f.keyAna, nil); res.StatusCode != 200 {
+		t.Fatal(res.StatusCode)
+	}
+	lib := f.api.libs.Use("sub-ana")
+	link, _ := f.store.Get(ctx, "sub-ana")
+	f.api.libs.Forget("sub-ana")
+	for _, err := range []error{library.ErrWiped, ente.ErrUnauthorized} {
+		w := httptest.NewRecorder()
+		f.api.failure(ctx, w, caller{link: link, lib: lib}, err)
+		if w.Code != 503 {
+			t.Errorf("%v: %d %s", err, w.Code, w.Body)
+		}
+	}
+	f.api.libs.Release("sub-ana", lib)
+	if l, _ := f.store.Get(ctx, "sub-ana"); l.Broken {
+		t.Error("link marked broken")
 	}
 }

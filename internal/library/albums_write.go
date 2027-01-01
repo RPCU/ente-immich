@@ -36,7 +36,9 @@ func (l *Library) writableAlbum(id int64) (ente.Album, error) {
 // CreateAlbum makes an album (collection.ts createAlbum), with its
 // description (public magic metadata caption) and photos.
 func (l *Library) CreateAlbum(ctx context.Context, name, description string, ids []int64) (int64, []Result, error) {
-	l.writeMu.Lock()
+	if err := l.lockWrite(); err != nil {
+		return 0, nil, err
+	}
 	c, err := l.createCollection(ctx, "album", name)
 	if err == nil && description != "" {
 		var a ente.Album
@@ -69,7 +71,9 @@ func (l *Library) setDescription(ctx context.Context, a ente.Album, description 
 // UpdateAlbum renames an album of the person's and/or sets its description
 // (nil: unchanged). Only its owner may (museum's rule).
 func (l *Library) UpdateAlbum(ctx context.Context, id int64, name, description *string) error {
-	l.writeMu.Lock()
+	if err := l.lockWrite(); err != nil {
+		return err
+	}
 	defer l.writeMu.Unlock()
 	a, err := l.writableAlbum(id)
 	if err != nil {
@@ -108,7 +112,9 @@ func (l *Library) UpdateAlbum(ctx context.Context, id int64, name, description *
 // others' (added by collaborators) just leave it, then the empty album is
 // deleted (collection.ts deleteCollection with keepFiles).
 func (l *Library) DeleteAlbum(ctx context.Context, id int64) error {
-	l.writeMu.Lock()
+	if err := l.lockWrite(); err != nil {
+		return err
+	}
 	defer l.writeMu.Unlock()
 	a, err := l.writableAlbum(id)
 	if err != nil {
@@ -145,7 +151,9 @@ func (l *Library) DeleteAlbum(ctx context.Context, id int64) error {
 // AddToAlbum adds the person's own photos to an album they own or
 // collaborate on. Someone else's photo is refused (Ente would copy it).
 func (l *Library) AddToAlbum(ctx context.Context, id int64, ids []int64) ([]Result, error) {
-	l.writeMu.Lock()
+	if err := l.lockWrite(); err != nil {
+		return nil, err
+	}
 	defer l.writeMu.Unlock()
 	a, err := l.writableAlbum(id)
 	if err != nil {
@@ -179,7 +187,9 @@ func (l *Library) AddToAlbum(ctx context.Context, id int64, ids []int64) ([]Resu
 // in someone else's album a person may take out their own photos, and an
 // admin anyone's (collection.ts removeFromCollection).
 func (l *Library) RemoveFromAlbum(ctx context.Context, id int64, ids []int64) ([]Result, error) {
-	l.writeMu.Lock()
+	if err := l.lockWrite(); err != nil {
+		return nil, err
+	}
 	defer l.writeMu.Unlock()
 	a, err := l.writableAlbum(id)
 	if err != nil {

@@ -23,7 +23,7 @@ func (a *API) photo(w http.ResponseWriter, r *http.Request, c caller) (library.I
 	}
 	item, err := c.lib.Photo(id)
 	if err != nil {
-		a.failure(r.Context(), w, c.link, err)
+		a.failure(r.Context(), w, c, err)
 		return library.Item{}, false
 	}
 	return item, true
@@ -70,7 +70,7 @@ func (a *API) thumbnail(w http.ResponseWriter, r *http.Request, c caller) {
 	img, err := c.lib.Thumbnail(r.Context(), item.ID)
 	release()
 	if err != nil {
-		a.failure(r.Context(), w, c.link, err)
+		a.failure(r.Context(), w, c, err)
 		return
 	}
 	mediaHeaders(w, "image/jpeg")
@@ -117,7 +117,7 @@ func (a *API) serveOriginal(w http.ResponseWriter, r *http.Request, c caller, it
 		img, ext, err := c.lib.LiveImage(r.Context(), item.ID)
 		release()
 		if err != nil {
-			a.failure(r.Context(), w, c.link, err)
+			a.failure(r.Context(), w, c, err)
 			return
 		}
 		name = strings.TrimSuffix(name, path.Ext(name)) + ext
@@ -126,7 +126,7 @@ func (a *API) serveOriginal(w http.ResponseWriter, r *http.Request, c caller, it
 	}
 	f, err := c.lib.Open(r.Context(), item.ID)
 	if err != nil {
-		a.failure(r.Context(), w, c.link, err)
+		a.failure(r.Context(), w, c, err)
 		return
 	}
 	defer f.Close()

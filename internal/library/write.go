@@ -48,6 +48,17 @@ const (
 )
 
 // refresh syncs now, whatever the list's age (after a write).
+// lockWrite takes writeMu, unless the library was dropped: then nothing
+// reaches museum (ErrWiped).
+func (l *Library) lockWrite() error {
+	l.writeMu.Lock()
+	if l.dropped.Load() {
+		l.writeMu.Unlock()
+		return ErrWiped
+	}
+	return nil
+}
+
 func (l *Library) refresh(ctx context.Context) error {
 	l.syncMu.Lock()
 	defer l.syncMu.Unlock()
@@ -257,7 +268,9 @@ func (l *Library) removeOwn(ctx context.Context, collectionID int64, files []ent
 // SetFavorite adds the person's own photos to their Favorites (made if
 // missing) or takes them out.
 func (l *Library) SetFavorite(ctx context.Context, ids []int64, favorite bool) error {
-	l.writeMu.Lock()
+	if err := l.lockWrite(); err != nil {
+		return err
+	}
 	defer l.writeMu.Unlock()
 	files, err := l.own(ids)
 	if err != nil {
@@ -351,7 +364,9 @@ func (e Edit) public() map[string]any {
 // museum refuses an update when its copy moved on: then the list is
 // refreshed and the update tried once more.
 func (l *Library) EditPhotos(ctx context.Context, ids []int64, e Edit) error {
-	l.writeMu.Lock()
+	if err := l.lockWrite(); err != nil {
+		return err
+	}
 	defer l.writeMu.Unlock()
 	if _, err := l.own(ids); err != nil {
 		return err
@@ -433,7 +448,9 @@ func sealMagic(current ente.Magic, changes map[string]any, key []byte) (ente.Mag
 // moveToTrash), never further: they can be restored in Ente until the trash
 // is emptied there.
 func (l *Library) Trash(ctx context.Context, ids []int64) error {
-	l.writeMu.Lock()
+	if err := l.lockWrite(); err != nil {
+		return err
+	}
 	defer l.writeMu.Unlock()
 	files, err := l.own(ids)
 	if err != nil {

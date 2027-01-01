@@ -125,11 +125,17 @@ one later), JPEG/PNG/GIF/WebP a real one (720 px, like Ente's).
   guess. So the server can't open anyone's keys at rest, and no background
   job needs them: an app's request opens them, the library lives in memory
   while the key is used, and both are dropped an hour after the last
-  request, on New key and on Disconnect (key bytes zeroed: best effort,
+  request (never while a request still uses them, e.g. a long upload or
+  video), on New key and on Disconnect. A dropped library takes no new
+  request and no write (a request caught mid-way gets 503 "try again",
+  never a "connect again"), and its keys are zeroed when the last request
+  using it ends (best effort,
   since Go can copy memory it manages, e.g. decryption buffers or a
   growing slice, and never promises to clear those copies). The 5-minute
   refresh happens only on a request. A row from before this scheme (no
-  salt) asks to connect again.
+  salt) asks to connect again. If Disconnect or New key happens while a
+  request is opening the row, the opened copy is wiped, not kept, and that
+  request gets 401 "Invalid API key" (its key no longer exists).
 - **Uploads**: at most 4 GiB each (413 above), 2 at once per key and 4 in
   all; read as they arrive (the read deadline moves on with each read, so a
   stalled upload is dropped after a minute, and one averaging under 32 KiB/s
@@ -166,7 +172,8 @@ one later), JPEG/PNG/GIF/WebP a real one (720 px, like Ente's).
   page shows when, above Connect.
 - **Activity**: counted in memory per key and written to Postgres once a
   minute and at shutdown (never a write per request); only successful
-  requests count. "inside RPCU" means the request had no `X-Forwarded-For`,
+  requests count, and only for the key that made them (a replaced key's
+  late request doesn't count for the new one). "inside RPCU" means the request had no `X-Forwarded-For`,
   "internet" that it had one (the gateway adds it to every outside
   request). Display only: a client can add the header to look like
   "internet", never remove the gateway's to look like "inside RPCU". The
@@ -217,7 +224,7 @@ one later), JPEG/PNG/GIF/WebP a real one (720 px, like Ente's).
   (`__Secure-ente-code-login`, `Path=/callback`) on the shared host.
 - **Revoking**: *New key* (password again) replaces the row: the old key
   stops at once and opens nothing. *Disconnect* needs no secret: it deletes
-  the row (locked keys, key hash, activity) and drops the library from
+  the row (locked keys, key hash, activity, any tombstone) and drops the library from
   memory. If an app used the key in the last hour, the bridge also logs its
   Ente session out on museum; otherwise nobody can open that session's
   token anymore, and it stays listed in RPCU Photos (Settings → Active
@@ -264,13 +271,19 @@ one later), JPEG/PNG/GIF/WebP a real one (720 px, like Ente's).
 | `ENTE_IMMICH_IMMICH_URL` | `http://ente-immich.ente.svc:8081` | the inside address shown to people |
 | `ENTE_IMMICH_STORAGE_HOSTS` | `photos-s3.rpcu.io` | comma-separated hosts museum's signed addresses may point to |
 
+Restoring: don't restore `ente_immich` from a backup. A restored row still
+opens with its old API key (the encryption binds only the subject), so it
+would bring back keys people replaced or disconnected. If it ever happens,
+clear the table right after (`DELETE FROM links;`): everyone connects
+again, which is all the database is worth.
+
 Memory: Ente's key derivation can use up to 1 GiB for accounts with
 "sensitive" parameters; logins run one at a time. The photo list of each
 person whose apps used their key in the last hour is kept in memory (about
 a kilobyte per photo), refreshed on a request when older than 5 minutes,
 and right after each write. A thumbnail being made can
 take up to 200 MB (one at a time). The database needs no
-backup: people can connect again.
+backup (see Restoring): people can connect again.
 
 ## Development
 

@@ -31,7 +31,7 @@ func TestAppNameAndVia(t *testing.T) {
 
 type failing struct{ store.Store }
 
-func (failing) AddActivity(context.Context, map[string]store.Activity) error {
+func (failing) AddActivity(context.Context, map[store.Of]store.Activity) error {
 	return errors.New("db down")
 }
 
@@ -41,13 +41,15 @@ func TestRecordAndFlush(t *testing.T) {
 	tr := New(func() time.Time { return now })
 	s := store.NewMemory()
 	s.Now = func() time.Time { return now }
-	_ = s.Save(ctx, "sub-ana", "ana@example.com", ente.Secrets{}, store.NewKey())
+	key := store.NewKey()
+	hash := store.KeyHash(key)
+	_ = s.Save(ctx, "sub-ana", "ana@example.com", ente.Secrets{}, key)
 	for _, k := range []Kind{Read, Read, Upload, Edit, Trash} {
-		tr.Record("sub-ana", k, Internet, "TREK/2")
+		tr.Record("sub-ana", hash, k, Internet, "TREK/2")
 	}
 	now = now.Add(time.Minute)
-	tr.Record("sub-ana", Read, Inside, "Dawarich/1")
-	if p := tr.Pending("sub-ana"); p.Reads != 3 || p.App != "Dawarich" || p.Via != Inside {
+	tr.Record("sub-ana", hash, Read, Inside, "Dawarich/1")
+	if p := tr.Pending("sub-ana", hash); p.Reads != 3 || p.App != "Dawarich" || p.Via != Inside {
 		t.Errorf("pending: %+v", p)
 	}
 	// Nothing reaches the store before a flush.
@@ -55,7 +57,7 @@ func TestRecordAndFlush(t *testing.T) {
 		t.Error("written per request")
 	}
 	// A failed flush keeps the counts.
-	if err := tr.Flush(ctx, failing{s}); err == nil || tr.Pending("sub-ana").Reads != 3 {
+	if err := tr.Flush(ctx, failing{s}); err == nil || tr.Pending("sub-ana", hash).Reads != 3 {
 		t.Error("counts lost on a failed flush")
 	}
 	if err := tr.Flush(ctx, s); err != nil {
@@ -65,7 +67,7 @@ func TestRecordAndFlush(t *testing.T) {
 	if a := l.Activity; a.Reads != 3 || a.Uploads != 1 || a.Edits != 1 || a.Trashed != 1 || a.App != "Dawarich" || !a.LastUsed.Equal(now) {
 		t.Errorf("stored: %+v", a)
 	}
-	if tr.Pending("sub-ana").Reads != 0 {
+	if tr.Pending("sub-ana", hash).Reads != 0 {
 		t.Error("pending not cleared")
 	}
 }
@@ -80,8 +82,9 @@ func TestExpire(t *testing.T) {
 	old, used := store.NewKey(), store.NewKey()
 	_ = s.Save(ctx, "sub-old", "o@example.com", ente.Secrets{}, old)
 	_ = s.Save(ctx, "sub-used", "u@example.com", ente.Secrets{}, used)
+	usedHash := store.KeyHash(used)
 	now = now.Add(80 * 24 * time.Hour)
-	tr.Record("sub-used", Read, Inside, "Dawarich")
+	tr.Record("sub-used", usedHash, Read, Inside, "Dawarich")
 	now = now.Add(11 * 24 * time.Hour) // 91 days after both were made
 	gone, err := tr.Expire(ctx, s)
 	if err != nil || len(gone) != 1 || gone[0] != "sub-old" {
@@ -109,5 +112,23 @@ func TestAgo(t *testing.T) {
 		if got := Ago(now.Add(-d), now); got != want {
 			t.Errorf("%v: %q", d, got)
 		}
+	}
+}
+
+// A late request of a replaced key counts for that key, not the new one.
+func TestActivityPerKey(t *testing.T) {
+	ctx := context.Background()
+	tr := New(nil)
+	s := store.NewMemory()
+	oldKey, newKey := store.NewKey(), store.NewKey()
+	_ = s.Save(ctx, "sub-ana", "ana@example.com", ente.Secrets{}, newKey)
+	tr.Record("sub-ana", store.KeyHash(oldKey), Upload, Internet, "Old")
+	tr.Record("sub-ana", store.KeyHash(newKey), Read, Inside, "New")
+	if tr.Pending("sub-ana", store.KeyHash(newKey)).Uploads != 0 {
+		t.Error("old key counted for the new one")
+	}
+	_ = tr.Flush(ctx, s)
+	if l, _ := s.Get(ctx, "sub-ana"); l.Activity.Uploads != 0 || l.Activity.Reads != 1 || l.Activity.App != "New" {
+		t.Errorf("%+v", l.Activity)
 	}
 }

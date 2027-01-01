@@ -73,6 +73,10 @@ devenv shell -- bash -c 'gofumpt -l . && golines --max-len=160 --dry-run . && go
   wiped after `IdleTTL` unused, on New key, Disconnect and expiry). New
   key = the connect flow again (password, TOTP); Disconnect works without
   secrets. Don't store the key, derived keys or plaintext secrets anywhere.
+  Call museum with a library only while holding it (`Registry.Get` or
+  `Use`, then `Release`): a held library is never wiped under you, a
+  dropped one refuses writes (`ErrWiped` → 503, never `MarkBroken`).
+  `MarkBroken`, `ForgetKey` and activity are scoped to the key hash.
 - Activity: `activity.Tracker` in memory, written at most each minute and
   at shutdown; never a database write per request. Schema changes are
   idempotent statements appended to `store.migrations`

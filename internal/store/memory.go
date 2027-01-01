@@ -86,6 +86,7 @@ func (m *Memory) Save(_ context.Context, subject, email string, s ente.Secrets, 
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.forgetTombstones(subject)
 	m.links[subject] = &memLink{Link: Link{Subject: subject, Email: email, Created: m.Now(), sealed: sealed, salt: salt}, keyHash: KeyHash(apiKey)}
 	return nil
 }
@@ -105,15 +106,24 @@ func (m *Memory) Delete(_ context.Context, subject string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	delete(m.links, subject)
+	m.forgetTombstones(subject)
 	return nil
 }
 
+func (m *Memory) forgetTombstones(subject string) {
+	for h, t := range m.tombstones {
+		if t.subject == subject {
+			delete(m.tombstones, h)
+		}
+	}
+}
+
 // AddActivity implements Store.
-func (m *Memory) AddActivity(_ context.Context, by map[string]Activity) error {
+func (m *Memory) AddActivity(_ context.Context, by map[Of]Activity) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	for subject, a := range by {
-		if l := m.links[subject]; l != nil {
+	for of, a := range by {
+		if l := m.links[of.Subject]; l != nil && string(l.keyHash) == of.KeyHash {
 			l.Activity = l.Activity.Add(a)
 		}
 	}

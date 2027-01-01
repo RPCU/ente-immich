@@ -285,7 +285,7 @@ func (s *Server) show(w http.ResponseWriter, r *http.Request, sess session, extr
 	p.Email, p.CSRF, p.PublicURL, p.InternalURL = sess.Email, sess.CSRF, s.cfg.APIPublicURL, s.cfg.ImmichURL
 	if link != nil {
 		p.Linked, p.Broken, p.HasKey, p.Since = true, link.Broken, link.HasKey, link.Created
-		p.Activity = link.Activity.Add(s.act.Pending(sess.Subject))
+		p.Activity = link.Activity.Add(s.act.Pending(sess.Subject, link.KeyHash))
 		if !p.Activity.LastUsed.IsZero() {
 			p.LastUsed = activity.Ago(p.Activity.LastUsed, s.now())
 		}
@@ -507,12 +507,16 @@ func (s *Server) finish(ctx context.Context, w http.ResponseWriter, r *http.Requ
 	// The old session can be ended only if its keys are in memory (an app
 	// used the old key in the last hour); otherwise its token is locked
 	// with a key that no longer exists.
-	if old := s.libs.Peek(sess.Subject); old != nil {
-		s.logout(ctx, sess.Subject, old.Secrets())
-	}
+	// Put drops the old library first, so no new request uses it.
+	prev := s.libs.Use(sess.Subject)
 	// Start reading the library now, so the first app request is quick.
 	lib := s.libs.Put(sess.Subject, store.KeyHash(key), secrets)
+	if prev != nil {
+		s.logout(ctx, sess.Subject, prev.Secrets())
+		s.libs.Release(sess.Subject, prev)
+	}
 	go func() {
+		defer s.libs.Release(sess.Subject, lib)
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 		defer cancel()
 		if err := lib.Fresh(ctx); err != nil {
@@ -549,11 +553,17 @@ func (s *Server) unlink(w http.ResponseWriter, r *http.Request, sess session) {
 	s.act.Forget(sess.Subject)
 	notice := "Disconnected: the bridge forgot your locked keys and your API key. " +
 		"Its Ente session can't be unlocked by anyone anymore; you can also end it in RPCU Photos (Settings → Active sessions)."
-	if lib := s.libs.Peek(sess.Subject); lib != nil && link != nil {
-		s.logout(ctx, sess.Subject, lib.Secrets())
-		notice = "Disconnected: the bridge ended its Ente session and forgot your keys and your API key."
-	}
+	// Forget refuses new requests at once; the keys are wiped once the
+	// logout (and any request still running) is done.
+	lib := s.libs.Use(sess.Subject)
 	s.libs.Forget(sess.Subject)
+	if lib != nil {
+		if link != nil {
+			s.logout(ctx, sess.Subject, lib.Secrets())
+			notice = "Disconnected: the bridge ended its Ente session and forgot your keys and your API key."
+		}
+		s.libs.Release(sess.Subject, lib)
+	}
 	s.log.Info("unlinked", "sub", sess.Subject)
 	s.show(w, r, sess, page{Notice: notice})
 }

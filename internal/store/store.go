@@ -53,6 +53,16 @@ type Activity struct {
 	Reads, Uploads, Edits, Trashed int64
 }
 
+// Of names one key of a link: activity counts for that key only (a
+// replaced key's late request doesn't count for the new one).
+type Of struct {
+	Subject string
+	KeyHash string
+}
+
+// OfKey names the key with this hash of the subject's link.
+func OfKey(subject string, keyHash []byte) Of { return Of{Subject: subject, KeyHash: string(keyHash)} }
+
 // Add merges newer activity d into a.
 func (a Activity) Add(d Activity) Activity {
 	if d.LastUsed.After(a.LastUsed) {
@@ -77,8 +87,8 @@ type Store interface {
 	// of a replaced key must not break the new one).
 	MarkBroken(ctx context.Context, subject string, keyHash []byte) error
 	Delete(ctx context.Context, subject string) error
-	// AddActivity adds activity to links (by subject).
-	AddActivity(ctx context.Context, by map[string]Activity) error
+	// AddActivity adds activity to links, if they still have that key.
+	AddActivity(ctx context.Context, by map[Of]Activity) error
 	// Expire deletes the links unused since unusedSince, keeping a tombstone
 	// of each key, and forgets tombstones older than forgetBefore. It
 	// returns the subjects of the deleted links.

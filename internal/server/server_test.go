@@ -347,14 +347,16 @@ func TestReconnectGivesANewKey(t *testing.T) {
 func TestActivityOnThePage(t *testing.T) {
 	f := setup(t)
 	f.signIn(t)
-	f.connect(t)
+	key := f.connect(t)
 	_ = f.store.AddActivity(
 		context.Background(),
-		map[string]store.Activity{"sub-ana": {LastUsed: f.clock, Via: activity.Inside, App: "Dawarich", Reads: 10, Uploads: 2}},
+		map[store.Of]store.Activity{
+			store.OfKey("sub-ana", store.KeyHash(key)): {LastUsed: f.clock, Via: activity.Inside, App: "Dawarich", Reads: 10, Uploads: 2},
+		},
 	)
 	f.clock = f.clock.Add(time.Minute)
-	f.act.Record("sub-ana", activity.Trash, activity.Internet, "<b>Evil</b>/1")
-	f.act.Record("sub-ana", activity.Edit, activity.Internet, "<b>Evil</b>/1")
+	f.act.Record("sub-ana", store.KeyHash(key), activity.Trash, activity.Internet, "<b>Evil</b>/1")
+	f.act.Record("sub-ana", store.KeyHash(key), activity.Edit, activity.Internet, "<b>Evil</b>/1")
 	f.clock = f.clock.Add(5 * time.Minute)
 	_, page := f.do(t, "GET", "", nil)
 	for _, want := range []string{

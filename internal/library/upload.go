@@ -254,7 +254,9 @@ func (l *Library) Commit(ctx context.Context, sp *Spooled, u Upload) (id int64, 
 		nf.PublicMagicMetadata = &m
 	}
 
-	l.writeMu.Lock()
+	if err := l.lockWrite(); err != nil {
+		return 0, false, err
+	}
 	created, err := l.createFile(ctx, nf, sp.key)
 	l.writeMu.Unlock()
 	if err != nil {

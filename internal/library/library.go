@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/RPCU/ente-immich/internal/ente"
@@ -63,8 +64,12 @@ type Library struct {
 	lastSync time.Time
 	// infos summarises each album, computed once per sync.
 	infos map[int64]AlbumInfo
-	// wiped is set once the keys are gone: the library is never used again.
-	wiped bool
+	// lifeMu guards inUse (requests using the library); dropped is set
+	// once it leaves the registry: no new use or write, keys wiped when
+	// the last use ends.
+	lifeMu  sync.Mutex
+	inUse   int
+	dropped atomic.Bool
 
 	macs macCache
 }
@@ -98,16 +103,10 @@ func (l *Library) fresh() bool {
 	return !l.lastSync.IsZero() && l.now().Sub(l.lastSync) < MaxAge
 }
 
-func (l *Library) isWiped() bool {
-	l.mu.RLock()
-	defer l.mu.RUnlock()
-	return l.wiped
-}
-
 // sync fetches what changed since the last sync. It works on copies and
 // swaps them in at the end, so a failed sync changes nothing.
 func (l *Library) sync(ctx context.Context) error {
-	if l.isWiped() {
+	if l.dropped.Load() {
 		return ErrWiped
 	}
 	l.mu.RLock()
@@ -463,18 +462,26 @@ func (l *Library) Stats() Stats {
 // memory after its last request.
 const IdleTTL = time.Hour
 
+// ErrStale means the link changed (Disconnect, New key) while its secrets
+// were being opened: the opened copy is wiped, not kept.
+var ErrStale = errors.New("the link changed while it was opened")
+
 // Registry holds the libraries of people whose apps used their key in the
 // last IdleTTL, by Zitadel subject. Secrets are opened with the API key on
 // the first request (the server can't open them at rest), so nothing here
 // runs without a request: a library is refreshed only by requests, and
-// dropped, its keys wiped, after IdleTTL without any (Sweep), on
-// Disconnect and on New key (Forget).
+// dropped after IdleTTL without any (Sweep), on Disconnect and on New key
+// (Forget, Put). A dropped library takes no new request and no write; its
+// keys are zeroed as soon as the requests using it end.
 type Registry struct {
 	museum Museum
 	now    func() time.Time
 
 	mu   sync.Mutex
 	libs map[string]*cached
+	// gen counts, per subject, the changes that make an opened copy stale
+	// (Forget, ForgetKey, Put).
+	gen map[string]uint64
 }
 
 type cached struct {
@@ -485,50 +492,85 @@ type cached struct {
 
 // NewRegistry makes an empty registry.
 func NewRegistry(m Museum) *Registry {
-	return &Registry{museum: m, now: time.Now, libs: map[string]*cached{}}
+	return &Registry{museum: m, now: time.Now, libs: map[string]*cached{}, gen: map[string]uint64{}}
 }
 
 // SetClock replaces the registry's clock (tests).
 func (r *Registry) SetClock(now func() time.Time) { r.now = now }
 
-// Get returns the person's library for the key with this hash, opening the
-// secrets with unlock when it isn't in memory (or was made with another
-// key).
+// Get returns the person's library for the key with this hash, in use until
+// Release, opening the secrets with unlock when it isn't in memory (or was
+// made with another key). If the link changed while unlock ran, the opened
+// secrets are wiped and Get returns ErrStale.
 func (r *Registry) Get(subject string, keyHash []byte, unlock func() (ente.Secrets, error)) (*Library, error) {
 	r.mu.Lock()
-	if c := r.libs[subject]; c != nil && string(c.keyHash) == string(keyHash) {
-		c.used = r.now()
+	if l := r.hit(subject, keyHash); l != nil {
 		r.mu.Unlock()
-		return c.lib, nil
+		return l, nil
 	}
+	gen := r.gen[subject]
 	r.mu.Unlock()
 	s, err := unlock()
 	if err != nil {
 		return nil, err
 	}
-	return r.Put(subject, keyHash, s), nil
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if l := r.hit(subject, keyHash); l != nil {
+		wipeSecrets(s) // another request of the same key opened it first
+		return l, nil
+	}
+	if r.gen[subject] != gen {
+		wipeSecrets(s)
+		return nil, ErrStale
+	}
+	if c := r.libs[subject]; c != nil {
+		c.lib.drop()
+	}
+	l := newLibrary(r.museum, s, r.now)
+	l.acquire()
+	r.libs[subject] = &cached{lib: l, keyHash: append([]byte(nil), keyHash...), used: r.now()}
+	return l, nil
+}
+
+// hit returns the cached library of this key, acquired (holding r.mu).
+func (r *Registry) hit(subject string, keyHash []byte) *Library {
+	if c := r.libs[subject]; c != nil && string(c.keyHash) == string(keyHash) && c.lib.acquire() {
+		c.used = r.now()
+		return c.lib
+	}
+	return nil
+}
+
+// Release ends a use of a library from Get or Use; the idle hour starts
+// again from now.
+func (r *Registry) Release(subject string, l *Library) {
+	r.mu.Lock()
+	if c := r.libs[subject]; c != nil && c.lib == l {
+		c.used = r.now()
+	}
+	r.mu.Unlock()
+	l.release()
 }
 
 // Put keeps a library made with these secrets for the key with this hash
-// (after connecting: the secrets are in memory already), replacing and
-// wiping any other.
+// (after connecting: the secrets are in memory already), in use until
+// Release, dropping any other. It makes copies being opened stale.
 func (r *Registry) Put(subject string, keyHash []byte, s ente.Secrets) *Library {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.gen[subject]++
 	if c := r.libs[subject]; c != nil {
-		if string(c.keyHash) == string(keyHash) {
-			c.used = r.now()
-			wipeSecrets(s)
-			return c.lib
-		}
-		c.lib.wipe()
+		c.lib.drop()
 	}
 	l := newLibrary(r.museum, s, r.now)
+	l.acquire()
 	r.libs[subject] = &cached{lib: l, keyHash: append([]byte(nil), keyHash...), used: r.now()}
 	return l
 }
 
-// Peek returns the person's library if it is in memory, else nil.
+// Peek returns the person's library if it is in memory, else nil (for
+// its stats only: use Use to call museum with it).
 func (r *Registry) Peek(subject string) *Library {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -538,13 +580,23 @@ func (r *Registry) Peek(subject string) *Library {
 	return nil
 }
 
-// Forget drops the person's library and wipes its keys (Disconnect, New
-// key, a refused token, an expired key).
+// Use returns the person's library in use until Release, or nil.
+func (r *Registry) Use(subject string) *Library {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if c := r.libs[subject]; c != nil && c.lib.acquire() {
+		return c.lib
+	}
+	return nil
+}
+
+// Forget drops the person's library (Disconnect, New key, an expired key).
 func (r *Registry) Forget(subject string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.gen[subject]++
 	if c := r.libs[subject]; c != nil {
-		c.lib.wipe()
+		c.lib.drop()
 		delete(r.libs, subject)
 	}
 }
@@ -555,19 +607,21 @@ func (r *Registry) ForgetKey(subject string, keyHash []byte) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if c := r.libs[subject]; c != nil && string(c.keyHash) == string(keyHash) {
-		c.lib.wipe()
+		r.gen[subject]++
+		c.lib.drop()
 		delete(r.libs, subject)
 	}
 }
 
-// Sweep drops the libraries unused for IdleTTL; it returns how many.
+// Sweep drops the libraries unused for IdleTTL and not in use; it returns
+// how many.
 func (r *Registry) Sweep() int {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	n := 0
 	for subject, c := range r.libs {
-		if r.now().Sub(c.used) >= IdleTTL {
-			c.lib.wipe()
+		if r.now().Sub(c.used) >= IdleTTL && c.lib.idle() {
+			c.lib.drop()
 			delete(r.libs, subject)
 			n++
 		}
@@ -589,13 +643,55 @@ func (r *Registry) Run(ctx context.Context) {
 	}
 }
 
-// Secrets returns the library's Ente secrets (to log the session out).
+// Secrets returns the library's Ente secrets (to log the session out; hold
+// the library with Use).
 func (l *Library) Secrets() ente.Secrets { return l.secrets }
 
+// acquire counts a use, unless the library was dropped.
+func (l *Library) acquire() bool {
+	l.lifeMu.Lock()
+	defer l.lifeMu.Unlock()
+	if l.dropped.Load() {
+		return false
+	}
+	l.inUse++
+	return true
+}
+
+// release ends a use; the last use of a dropped library wipes it.
+func (l *Library) release() {
+	l.lifeMu.Lock()
+	l.inUse--
+	last := l.inUse == 0 && l.dropped.Load()
+	l.lifeMu.Unlock()
+	if last {
+		l.wipe()
+	}
+}
+
+func (l *Library) idle() bool {
+	l.lifeMu.Lock()
+	defer l.lifeMu.Unlock()
+	return l.inUse == 0
+}
+
+// drop refuses new uses and writes at once, and wipes the keys now or when
+// the last use ends (so a running request never sees zeroed keys).
+func (l *Library) drop() {
+	l.lifeMu.Lock()
+	first := !l.dropped.Swap(true)
+	now := first && l.inUse == 0
+	l.lifeMu.Unlock()
+	if now {
+		l.wipe()
+	}
+}
+
 // wipe zeroes the library's keys and drops its list. Best effort: Go may
-// have copied key bytes (decryption buffers, the garbage collector), and a
-// request still running on it fails rather than reading.
+// have copied key bytes (decryption buffers, the garbage collector).
 func (l *Library) wipe() {
+	l.writeMu.Lock()
+	defer l.writeMu.Unlock()
 	l.syncMu.Lock()
 	defer l.syncMu.Unlock()
 	l.mu.Lock()
@@ -609,11 +705,14 @@ func (l *Library) wipe() {
 	}
 	l.albums, l.files, l.infos = map[int64]*album{}, map[int64]*entry{}, nil
 	l.lastSync = time.Time{}
-	l.wiped = true
 	l.macs.mu.Lock()
 	l.macs.files = map[int64][][]byte{}
 	l.macs.mu.Unlock()
 }
+
+// Dropped says the library was dropped: an error then is ErrWiped's
+// business, never the link's.
+func (l *Library) Dropped() bool { return l.dropped.Load() }
 
 func wipeSecrets(s ente.Secrets) {
 	zero(s.Token)

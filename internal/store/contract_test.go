@@ -51,10 +51,12 @@ func storeContract(t *testing.T, s Store) {
 		t.Error("bob's key opened ana's secrets")
 	}
 
+	// Activity for another key (a replaced one) doesn't count.
+	_ = s.AddActivity(ctx, map[Of]Activity{OfKey("sub-ana", KeyHash(NewKey())): {LastUsed: time.Now(), Reads: 100}})
 	// Activity adds up; the newest use names the app.
 	t0 := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
-	_ = s.AddActivity(ctx, map[string]Activity{"sub-ana": {LastUsed: t0.Add(time.Hour), Via: "internet", App: "TREK", Reads: 3, Uploads: 1}})
-	_ = s.AddActivity(ctx, map[string]Activity{"sub-ana": {LastUsed: t0, Via: "inside RPCU", App: "Dawarich", Reads: 2, Edits: 4, Trashed: 1}})
+	_ = s.AddActivity(ctx, map[Of]Activity{OfKey("sub-ana", KeyHash(k1)): {LastUsed: t0.Add(time.Hour), Via: "internet", App: "TREK", Reads: 3, Uploads: 1}})
+	_ = s.AddActivity(ctx, map[Of]Activity{OfKey("sub-ana", KeyHash(k1)): {LastUsed: t0, Via: "inside RPCU", App: "Dawarich", Reads: 2, Edits: 4, Trashed: 1}})
 	if l, _ := s.Get(ctx, "sub-ana"); l.Activity.Reads != 5 || l.Activity.Uploads != 1 || l.Activity.Edits != 4 || l.Activity.Trashed != 1 ||
 		l.Activity.App != "TREK" || l.Activity.Via != "internet" || !l.Activity.LastUsed.Equal(t0.Add(time.Hour)) {
 		t.Errorf("activity: %+v", l.Activity)
@@ -105,7 +107,7 @@ func storeContract(t *testing.T, s Store) {
 	// tombstone says so until it is forgotten.
 	kc := NewKey()
 	_ = s.Save(ctx, "sub-cy", "cy@example.com", secrets, kc)
-	_ = s.AddActivity(ctx, map[string]Activity{"sub-cy": {LastUsed: time.Now().Add(time.Hour), Reads: 1}})
+	_ = s.AddActivity(ctx, map[Of]Activity{OfKey("sub-cy", KeyHash(kc)): {LastUsed: time.Now().Add(time.Hour), Reads: 1}})
 	gone, err := s.Expire(ctx, time.Now().Add(time.Minute), time.Now().Add(-time.Hour))
 	if err != nil || !slices.Contains(gone, "sub-bob") || slices.Contains(gone, "sub-cy") {
 		t.Fatalf("expire: %v %v", gone, err)
@@ -122,14 +124,32 @@ func storeContract(t *testing.T, s Store) {
 	if at, _ := s.ExpiredKey(ctx, kc); at != nil {
 		t.Error("a live key has a tombstone")
 	}
-	// Connecting again hides the note; old tombstones are forgotten.
+	// Connecting again removes the note; tombstones are forgotten with
+	// the link and after 180 days.
 	_ = s.Save(ctx, "sub-bob", "bob@example.com", secrets, NewKey())
 	if at, _ := s.ExpiredFor(ctx, "sub-bob"); at != nil {
 		t.Error("note shown while connected")
 	}
-	_, _ = s.Expire(ctx, time.Now().Add(-24*time.Hour), time.Now().Add(time.Hour))
 	if at, _ := s.ExpiredKey(ctx, kb); at != nil {
-		t.Error("tombstone not forgotten")
+		t.Error("tombstone kept after connecting again")
+	}
+	_ = s.Delete(ctx, "sub-bob")
+	if at, _ := s.ExpiredFor(ctx, "sub-bob"); at != nil {
+		t.Error("the old note is back after Disconnect")
+	}
+	// Switched off, then Disconnect: no tombstone is left.
+	kd := NewKey()
+	_ = s.Save(ctx, "sub-dee", "dee@example.com", secrets, kd)
+	_, _ = s.Expire(ctx, time.Now().Add(time.Minute), time.Now().Add(-time.Hour))
+	_ = s.Delete(ctx, "sub-dee")
+	if at, _ := s.ExpiredKey(ctx, kd); at != nil {
+		t.Error("Delete kept the tombstone")
+	}
+	_ = s.Save(ctx, "sub-old", "o@example.com", secrets, kd)
+	_, _ = s.Expire(ctx, time.Now().Add(time.Minute), time.Now().Add(-time.Hour))
+	_, _ = s.Expire(ctx, time.Now().Add(-24*time.Hour), time.Now().Add(time.Hour))
+	if at, _ := s.ExpiredKey(ctx, kd); at != nil {
+		t.Error("tombstone not forgotten after 180 days")
 	}
 	_ = s.Delete(ctx, "sub-bob")
 	_ = s.Delete(ctx, "sub-cy")

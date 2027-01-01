@@ -99,7 +99,7 @@ func (a *API) writeFailed(w http.ResponseWriter, r *http.Request, c caller, err 
 		writeJSON(w, http.StatusForbidden, message("Only the owner can change this in Ente"))
 		return
 	}
-	a.failure(r.Context(), w, c.link, err)
+	a.failure(r.Context(), w, c, err)
 }
 
 // applyEdit changes the photos: favourite first, then the details.

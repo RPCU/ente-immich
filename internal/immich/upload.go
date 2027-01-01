@@ -175,7 +175,7 @@ func (a *API) uploadFailed(w http.ResponseWriter, r *http.Request, c caller, err
 	case err == nil, errors.Is(err, multipart.ErrMessageTooLarge), errors.Is(err, io.ErrUnexpectedEOF):
 		writeJSON(w, http.StatusBadRequest, message("The upload is malformed or was cut off"))
 	default:
-		a.failure(r.Context(), w, c.link, err)
+		a.failure(r.Context(), w, c, err)
 	}
 }
 

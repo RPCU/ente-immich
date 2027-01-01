@@ -66,6 +66,7 @@ func setup(t *testing.T) *fixture {
 	if err := f.lib.Fresh(context.Background()); err != nil {
 		t.Fatal(err)
 	}
+	f.reg.Release("sub-ana", f.lib)
 	return f
 }
 
@@ -377,14 +378,20 @@ func TestRegistryDropsIdleLibraries(t *testing.T) {
 		unlocks++
 		return ente.Secrets{}, errors.New("not expected")
 	}
-	if l, err := f.reg.Get("sub-ana", []byte("hash-1"), unlock); err != nil || l != f.lib || unlocks != 0 {
-		t.Fatalf("cached library not reused: %v %d", err, unlocks)
+	use := func() {
+		t.Helper()
+		l, err := f.reg.Get("sub-ana", []byte("hash-1"), unlock)
+		if err != nil || l != f.lib || unlocks != 0 {
+			t.Fatalf("cached library not reused: %v %d", err, unlocks)
+		}
+		f.reg.Release("sub-ana", l)
 	}
+	use()
 	f.clock = f.clock.Add(IdleTTL - time.Minute)
 	if f.reg.Sweep() != 0 || f.reg.Peek("sub-ana") == nil {
 		t.Fatal("dropped while in use")
 	}
-	_, _ = f.reg.Get("sub-ana", []byte("hash-1"), unlock) // a request: the hour starts again
+	use() // a request: the hour starts again
 	f.clock = f.clock.Add(IdleTTL - time.Minute)
 	if f.reg.Sweep() != 0 {
 		t.Fatal("dropped although used")
@@ -409,9 +416,92 @@ func TestRegistryDropsIdleLibraries(t *testing.T) {
 	if len(f.m.Calls()) != calls {
 		t.Errorf("museum called after the drop: %v", f.m.Calls()[calls:])
 	}
-	// The next request opens the secrets again; another key's hash too.
+	// The next request opens the secrets again.
 	if _, err := f.reg.Get("sub-ana", []byte("hash-1"), unlock); err == nil || unlocks != 1 {
 		t.Errorf("not unlocked again: %v %d", err, unlocks)
+	}
+}
+
+// A library in use (a long upload or video) is never swept, and its keys
+// are wiped only when the last use ends, however it was dropped.
+func TestRegistryKeepsLibrariesInUse(t *testing.T) {
+	f := setup(t)
+	l := f.reg.Use("sub-ana")
+	f.clock = f.clock.Add(3 * IdleTTL)
+	if f.reg.Sweep() != 0 || f.reg.Peek("sub-ana") == nil {
+		t.Fatal("swept while in use")
+	}
+	f.reg.Release("sub-ana", l) // the hour starts again at the end of the use
+	if f.reg.Sweep() != 0 {
+		t.Fatal("swept right after a long use")
+	}
+	l = f.reg.Use("sub-ana")
+	f.reg.Forget("sub-ana") // Disconnect during a request
+	if bytes.Equal(f.secrets.MasterKey, make([]byte, 32)) {
+		t.Fatal("keys wiped under a running request")
+	}
+	if f.reg.Use("sub-ana") != nil {
+		t.Error("a dropped library took a new request")
+	}
+	// Writes of a dropped library never reach museum.
+	calls := len(f.m.Calls())
+	if err := l.SetFavorite(context.Background(), []int64{f.ids["a"]}, true); !errors.Is(err, ErrWiped) {
+		t.Errorf("write after drop: %v", err)
+	}
+	if _, _, err := l.CreateAlbum(context.Background(), "x", "", nil); !errors.Is(err, ErrWiped) {
+		t.Errorf("album after drop: %v", err)
+	}
+	if len(f.m.Calls()) != calls {
+		t.Errorf("museum called: %v", f.m.Calls()[calls:])
+	}
+	f.reg.Release("sub-ana", l)
+	if !bytes.Equal(f.secrets.MasterKey, make([]byte, 32)) || !l.Dropped() {
+		t.Error("keys not wiped after the last use")
+	}
+}
+
+// Disconnect or New key while a request opens the secrets: the opened copy
+// is wiped, never cached.
+func TestRegistryStaleUnlock(t *testing.T) {
+	for name, change := range map[string]func(r *Registry){
+		"disconnect": func(r *Registry) { r.Forget("sub-ana") },
+		"new key": func(r *Registry) {
+			r.Release("sub-ana", r.Put("sub-ana", []byte("hash-2"), ente.Secrets{UserID: 1, Token: []byte("t2"), MasterKey: bytes.Repeat([]byte{3}, 32)}))
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := setup(t)
+			f.reg.Forget("sub-ana")
+			opened := ente.Secrets{UserID: 1, Token: []byte("t1"), MasterKey: bytes.Repeat([]byte{5}, 32)}
+			_, err := f.reg.Get("sub-ana", []byte("hash-1"), func() (ente.Secrets, error) {
+				change(f.reg) // happens while the row is being opened
+				return opened, nil
+			})
+			if !errors.Is(err, ErrStale) {
+				t.Fatalf("err %v", err)
+			}
+			if !bytes.Equal(opened.MasterKey, make([]byte, 32)) || !bytes.Equal(opened.Token, make([]byte, 2)) {
+				t.Error("opened secrets not wiped")
+			}
+			if l := f.reg.Peek("sub-ana"); name == "disconnect" && l != nil {
+				t.Error("a disconnected link was cached again")
+			} else if name == "new key" && (l == nil || l.Dropped() || l.Secrets().Token[0] != 't') {
+				t.Error("the new key's library was replaced or wiped")
+			}
+		})
+	}
+	// Two first requests of the same key at once: both get the library.
+	f := setup(t)
+	f.reg.Forget("sub-ana")
+	var first *Library
+	second, err := f.reg.Get("sub-ana", []byte("hash-1"), func() (ente.Secrets, error) {
+		first, _ = f.reg.Get("sub-ana", []byte("hash-1"), func() (ente.Secrets, error) {
+			return ente.Secrets{Token: []byte("a"), MasterKey: make([]byte, 32)}, nil
+		})
+		return ente.Secrets{Token: []byte("b"), MasterKey: make([]byte, 32)}, nil
+	})
+	if err != nil || first == nil || second != first {
+		t.Errorf("concurrent first requests: %v", err)
 	}
 }
 
@@ -425,6 +515,7 @@ func TestRegistryForgetAndNewKey(t *testing.T) {
 	if !bytes.Equal(f.secrets.MasterKey, make([]byte, 32)) {
 		t.Error("old library's keys not wiped")
 	}
+	f.reg.Release("sub-ana", l2)
 	f.reg.Forget("sub-ana")
 	if f.reg.Peek("sub-ana") != nil || !bytes.Equal(s2.MasterKey, make([]byte, 32)) {
 		t.Error("forget kept the library or its keys")

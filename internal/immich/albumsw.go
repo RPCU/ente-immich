@@ -81,7 +81,7 @@ func (a *API) createAlbum(w http.ResponseWriter, r *http.Request, c caller) {
 func (a *API) answerAlbum(w http.ResponseWriter, r *http.Request, c caller, id int64, status int) {
 	info, items, err := c.lib.Album(id)
 	if err != nil {
-		a.failure(r.Context(), w, c.link, err)
+		a.failure(r.Context(), w, c, err)
 		return
 	}
 	writeJSON(w, status, ToAlbum(info, c.link.Email, items))
