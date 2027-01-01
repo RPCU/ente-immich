@@ -20,7 +20,8 @@ type need struct {
 // routePerms maps every authenticated route to its permission. Handler
 // refuses to start with a route missing here (and a test checks it): add
 // each new route's entry with the route. Immich names are those of Immich
-// 2.0's Permission enum (server/src/enum.ts).
+// 2.0's Permission enum (server/src/enum.ts, checked against v2.0.0); ""
+// where Immich's controller asks only for a login.
 var routePerms = map[string]need{
 	"GET /api/server/about":               {"", "server.about"},
 	"GET /api/users/me":                   {"", "user.read"},
@@ -36,7 +37,7 @@ var routePerms = map[string]need{
 	"GET /api/albums":                     {"", "album.read"},
 	"GET /api/albums/statistics":          {"", "album.statistics"},
 	"GET /api/albums/{id}":                {"", "album.read"},
-	"GET /api/map/markers":                {"", "map.read"},
+	"GET /api/map/markers":                {"", ""}, // Immich asks only for a login here
 	"GET /api/people":                     {"", "person.read"},
 	"POST /api/assets":                    {store.Upload, "asset.upload"},
 	"POST /api/assets/bulk-upload-check":  {store.Upload, "asset.upload"},
@@ -64,7 +65,7 @@ func forbidden(w http.ResponseWriter, n need) {
 func immichPerms(p store.Perms) []string {
 	var out []string
 	for _, n := range routePerms {
-		if p.Has(n.perm) && !slices.Contains(out, n.immich) {
+		if n.immich != "" && p.Has(n.perm) && !slices.Contains(out, n.immich) {
 			out = append(out, n.immich)
 		}
 	}

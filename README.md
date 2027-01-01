@@ -68,7 +68,7 @@ of Immich 1.133 and later.
 | `GET /api/albums` (`?shared=true`, `?assetId=`) | See (`album.read`) | TREK | own albums, or albums shared with the person. Favorites, uncategorized and hidden are not albums |
 | `GET /api/albums/{id}` (`?withoutAssets=true`) | See (`album.read`) | TREK | with its assets (Immich 2.x shape) |
 | `GET /api/albums/statistics` | See (`album.statistics`) | clients | `owned`, `shared`, `notShared` |
-| `GET /api/map/markers` | See (`map.read`) | map views | located photos: `isArchived`, `isFavorite`, `fileCreatedAfter/Before` |
+| `GET /api/map/markers` | See (login only in Immich) | map views | located photos: `isArchived`, `isFavorite`, `fileCreatedAfter/Before` |
 | `GET /api/people` | See (`person.read`) | clients | always empty (stub, see below) |
 | `POST /api/assets` (multipart `assetData` + `fileCreatedAt`, `fileModifiedAt`, `filename`, `isFavorite`, `visibility`) | Upload (`asset.upload`) | uploaders, mobile apps | encrypted like Ente's apps into the person's Uncategorized; `201 {id, status:"created"}`, or `200 {id, status:"duplicate"}` when the same content (Ente's BLAKE2b hash) is already theirs. Date and place from the JPEG's EXIF when present. Up to 4 GiB (413 above) |
 | `POST /api/assets/bulk-upload-check`, `POST /api/assets/exist` | Upload (`asset.upload`) | uploaders | everything accepted / nothing exists (Ente has no SHA-1 or device ids); duplicates are caught on upload |
