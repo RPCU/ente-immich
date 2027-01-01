@@ -54,11 +54,7 @@ var routePerms = map[string]need{
 
 // forbidden answers like Immich when a key lacks a permission.
 func forbidden(w http.ResponseWriter, n need) {
-	writeJSON(w, http.StatusForbidden, map[string]any{
-		"message":    "Missing required permission: " + n.immich,
-		"error":      "Forbidden",
-		"statusCode": http.StatusForbidden,
-	})
+	writeJSON(w, http.StatusForbidden, immichError(http.StatusForbidden, "Missing required permission: "+n.immich))
 }
 
 // immichPerms lists the Immich permissions a set of ours covers.

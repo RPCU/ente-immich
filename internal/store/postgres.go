@@ -41,6 +41,8 @@ var migrations = []string{
 	// an older row, which must reconnect) and its current, narrower ones.
 	`ALTER TABLE links ADD COLUMN IF NOT EXISTS granted text`,
 	`ALTER TABLE links ADD COLUMN IF NOT EXISTS perms text NOT NULL DEFAULT ''`,
+	// v4: HMAC of perms (seal-key derived): perms can't be changed outside.
+	`ALTER TABLE links ADD COLUMN IF NOT EXISTS perms_mac bytea`,
 	// Keys switched off after 90 days unused, kept 180 days for a clear
 	// message (no secrets: the link and its locked keys are gone).
 	`CREATE TABLE IF NOT EXISTS tombstones (
@@ -80,16 +82,17 @@ func Open(ctx context.Context, dsn string, sealer *Sealer) (*Postgres, error) {
 func (p *Postgres) Close() { p.pool.Close() }
 
 const columns = `subject, email, sealed, salt, broken, key_hash, created_at,
-  last_used_at, last_used_via, last_app, reads, uploads, edits, trashed, granted, perms`
+  last_used_at, last_used_via, last_app, reads, uploads, edits, trashed, granted, perms, perms_mac`
 
 func (p *Postgres) scan(row pgx.Row) (*Link, error) {
 	var l Link
 	var last *time.Time
 	var granted *string
 	var perms string
+	var mac []byte
 	a := &l.Activity
 	err := row.Scan(&l.Subject, &l.Email, &l.sealed, &l.salt, &l.Broken, &l.KeyHash, &l.Created,
-		&last, &a.Via, &a.App, &a.Reads, &a.Uploads, &a.Edits, &a.Trashed, &granted, &perms)
+		&last, &a.Via, &a.App, &a.Reads, &a.Uploads, &a.Edits, &a.Trashed, &granted, &perms, &mac)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}
@@ -101,6 +104,7 @@ func (p *Postgres) scan(row pgx.Row) (*Link, error) {
 	}
 	l.HasKey = l.KeyHash != nil
 	l.Perms = ParsePerms(perms)
+	p.sealer.checkPerms(&l, mac)
 	if granted != nil {
 		l.Granted = ParsePerms(*granted)
 	}
@@ -144,11 +148,11 @@ func (p *Postgres) Save(ctx context.Context, subject, email string, s ente.Secre
 		return err
 	}
 	_, err = tx.Exec(ctx, `
-INSERT INTO links (subject, email, sealed, salt, key_hash, granted, perms) VALUES ($1, $2, $3, $4, $5, $6, $6)
-ON CONFLICT (subject) DO UPDATE SET email = $2, sealed = $3, salt = $4, key_hash = $5, granted = $6, perms = $6, broken = false,
+INSERT INTO links (subject, email, sealed, salt, key_hash, granted, perms, perms_mac) VALUES ($1, $2, $3, $4, $5, $6, $6, $7)
+ON CONFLICT (subject) DO UPDATE SET email = $2, sealed = $3, salt = $4, key_hash = $5, granted = $6, perms = $6, perms_mac = $7, broken = false,
   created_at = now(), updated_at = now(), last_used_at = NULL, last_used_via = '', last_app = '',
   reads = 0, uploads = 0, edits = 0, trashed = 0`,
-		subject, email, sealed, salt, KeyHash(apiKey), granted.String())
+		subject, email, sealed, salt, KeyHash(apiKey), granted.String(), p.sealer.permsMAC(subject, KeyHash(apiKey), granted))
 	if err != nil {
 		return err
 	}
@@ -163,16 +167,20 @@ func (p *Postgres) Narrow(ctx context.Context, subject string, keyHash []byte, p
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	var current string
-	err = tx.QueryRow(ctx, `SELECT perms FROM links WHERE subject = $1 AND key_hash = $2 FOR UPDATE`, subject, keyHash).Scan(&current)
+	var mac []byte
+	err = tx.QueryRow(ctx, `SELECT perms, perms_mac FROM links WHERE subject = $1 AND key_hash = $2 FOR UPDATE`, subject, keyHash).
+		Scan(&current, &mac)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return nil
+		return ErrKeyChanged
 	}
 	if err != nil {
 		return err
 	}
-	next := perms.And(ParsePerms(current))
-	if _, err := tx.Exec(ctx, `UPDATE links SET perms = $3, updated_at = now() WHERE subject = $1 AND key_hash = $2`,
-		subject, keyHash, next.String()); err != nil {
+	l := Link{Subject: subject, KeyHash: keyHash, Perms: ParsePerms(current)}
+	p.sealer.checkPerms(&l, mac) // a tampered set narrows to see only
+	next := perms.And(l.Perms)
+	if _, err := tx.Exec(ctx, `UPDATE links SET perms = $3, perms_mac = $4, updated_at = now() WHERE subject = $1 AND key_hash = $2`,
+		subject, keyHash, next.String(), p.sealer.permsMAC(subject, keyHash, next)); err != nil {
 		return err
 	}
 	return tx.Commit(ctx)

@@ -296,6 +296,9 @@ func (s *Server) show(w http.ResponseWriter, r *http.Request, sess session, extr
 	if link != nil {
 		p.Linked, p.Broken, p.HasKey, p.Since = true, link.Broken, link.HasKey, link.Created
 		p.Perms = link.Effective()
+		if link.PermsTampered {
+			s.log.Warn("permissions don't match their MAC: see only", "sub", sess.Subject)
+		}
 		p.Activity = link.Activity.Add(s.act.Pending(sess.Subject, link.KeyHash))
 		if !p.Activity.LastUsed.IsZero() {
 			p.LastUsed = activity.Ago(p.Activity.LastUsed, s.now())
@@ -581,6 +584,10 @@ func (s *Server) narrow(w http.ResponseWriter, r *http.Request, sess session) {
 		return
 	case err == nil:
 		err = s.store.Narrow(ctx, sess.Subject, link.KeyHash, want)
+	}
+	if errors.Is(err, store.ErrKeyChanged) {
+		s.show(w, r, sess, page{Problem: "Your key just changed: check its permissions again."})
+		return
 	}
 	if err != nil {
 		s.log.Warn("narrowing permissions", "error", ente.SafeError(err))

@@ -3,6 +3,7 @@ package store
 import (
 	"bytes"
 	"context"
+	"errors"
 	"os"
 	"slices"
 	"testing"
@@ -96,7 +97,9 @@ func storeContract(t *testing.T, s Store) {
 	}
 	_ = s.Narrow(ctx, "sub-ana", KeyHash(k3), NewPerms(Upload))
 	_ = s.Narrow(ctx, "sub-ana", KeyHash(k3), NewPerms(AllPerms...))
-	_ = s.Narrow(ctx, "sub-ana", KeyHash(k2), NewPerms()) // a replaced key: no effect
+	if err := s.Narrow(ctx, "sub-ana", KeyHash(k2), NewPerms()); !errors.Is(err, ErrKeyChanged) {
+		t.Errorf("narrowing a replaced key: %v", err)
+	}
 	if l, _ = s.ByKey(ctx, k3); l.Effective().String() != "upload" || l.Granted.String() != "change,upload" {
 		t.Errorf("after narrowing: %q / %q", l.Effective().String(), l.Granted.String())
 	}
@@ -245,6 +248,31 @@ func TestPostgresStoreContract(t *testing.T) {
 		t.Error("row gone")
 	} else if _, err := p.Unlock(l, k); err == nil {
 		t.Error("unlocked with a changed granted set")
+	}
+	// Without the seal key, perms can't be changed at all: not widened
+	// (above: see only, flagged), and a narrowing not undone.
+	if l, _ := p.ByKey(ctx, k); l == nil || !l.PermsTampered {
+		t.Errorf("tampered perms not flagged: %+v", l)
+	}
+	_ = p.Save(ctx, "sub-raw", "raw@example.com", secrets, k, NewPerms(AllPerms...))
+	if l, _ := p.ByKey(ctx, k); l == nil || l.PermsTampered || l.Effective().String() != "change,trash,upload" {
+		t.Errorf("fresh row: %+v", l)
+	}
+	_ = p.Narrow(ctx, "sub-raw", KeyHash(k), NewPerms(Upload))
+	if l, _ := p.ByKey(ctx, k); l == nil || l.PermsTampered || l.Effective().String() != "upload" {
+		t.Errorf("narrowed row: %+v", l)
+	}
+	if _, err := p.pool.Exec(ctx, `UPDATE links SET perms = granted WHERE subject = 'sub-raw'`); err != nil {
+		t.Fatal(err)
+	}
+	if l, _ := p.ByKey(ctx, k); l == nil || l.Effective().String() != "" || !l.PermsTampered {
+		t.Errorf("narrowing undone by SQL: %+v", l)
+	}
+	if _, err := p.pool.Exec(ctx, `UPDATE links SET perms_mac = NULL WHERE subject = 'sub-raw'`); err != nil {
+		t.Fatal(err)
+	}
+	if l, _ := p.ByKey(ctx, k); l == nil || l.Effective().String() != "" {
+		t.Errorf("missing MAC: %+v", l)
 	}
 	// An older row (no granted set) asks to reconnect.
 	if _, err := p.pool.Exec(ctx, `UPDATE links SET granted = NULL WHERE subject = 'sub-raw'`); err != nil {

@@ -11,6 +11,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"math/rand/v2"
@@ -232,7 +233,19 @@ func (a *API) logged(next http.Handler) http.Handler {
 
 func message(m string) map[string]string { return map[string]string{"message": m} }
 
+// immichError is Immich's error body, with a random correlation id (it
+// links nothing: the bridge logs no request ids).
+func immichError(status int, msg string) map[string]any {
+	return map[string]any{"message": msg, "error": http.StatusText(status), "statusCode": status, "correlationId": fmt.Sprintf("%016x", rand.Uint64())}
+}
+
+// writeJSON writes v; an error made with message gets Immich 2.0's error
+// shape ({message, error, statusCode, correlationId}, like its
+// GlobalExceptionFilter).
 func writeJSON(w http.ResponseWriter, status int, v any) {
+	if m, ok := v.(map[string]string); ok && status >= 400 && len(m) == 1 && m["message"] != "" {
+		v = immichError(status, m["message"])
+	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(v)
@@ -367,6 +380,9 @@ func (a *API) authed(n need, next handler) http.HandlerFunc {
 		}
 		// Only this key opens the person's Ente secrets; they stay in
 		// memory while the key is used (library.IdleTTL).
+		if link.PermsTampered {
+			a.log.Warn("permissions don't match their MAC: see only", "sub", link.Subject)
+		}
 		// Refused before the secrets are opened or museum is called.
 		if !link.Effective().Has(n.perm) {
 			forbidden(w, n)

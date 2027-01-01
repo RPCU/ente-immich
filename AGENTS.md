@@ -72,7 +72,10 @@ devenv shell -- bash -c 'gofumpt -l . && golines --max-len=160 --dry-run . && go
   museum call. A new write kind gets a `store.Perm` (page, README table,
   `AllPerms`) rather than riding on an existing one silently. Effective
   permissions are `perms ∩ granted ∩ the grant the library was opened
-  with`; `granted` is in the inner AAD: never widen without the password.
+  with`; `granted` is in the inner AAD: never widen without the password. Every
+  write of `perms` goes through `Save`/`Narrow`, which write `perms_mac`.
+- JSON errors go through `writeJSON(status, message(...))` (or
+  `immichError`): Immich 2.0's shape with a `correlationId`.
 - Only the API key opens a person's Ente secrets (`store.Unlock`; inner
   HKDF layer from the key, outer `ENTE_IMMICH_SEAL_KEY`). Nothing may need
   them without a request: no background job, no code path that opens a

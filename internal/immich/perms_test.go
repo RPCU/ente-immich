@@ -130,36 +130,74 @@ func TestNarrowingAppliesAtOnce(t *testing.T) {
 	}
 }
 
-// A database writer can narrow, never widen: a widened current set is cut
-// to what the key was made with; a changed granted set makes the secrets
-// refuse to open.
+// Without the seal key, a database writer can't change a key's permissions
+// at all (a bad MAC means see only); with it, a widened current set is
+// still cut to what the key was made with, and a changed granted set makes
+// the secrets refuse to open.
 func TestPermissionTampering(t *testing.T) {
 	f := setup(t)
 	f.relink(t, nil)
 	all := store.NewPerms(store.AllPerms...)
-	f.store.Tamper("sub-ana", store.Perms{}, all)
-	if res, _ := f.do(t, "DELETE", "/api/assets", f.keyAna, map[string]any{"ids": []string{AssetID(f.ids["a"])}}); res.StatusCode != 403 {
+	del := map[string]any{"ids": []string{AssetID(f.ids["a"])}}
+	f.store.Tamper("sub-ana", all, all, false)
+	if res, _ := f.do(t, "DELETE", "/api/assets", f.keyAna, del); res.StatusCode != 403 || !strings.Contains(f.logs.String(), "MAC") {
+		t.Errorf("columns widened without the seal key: %d", res.StatusCode)
+	}
+	f.store.Tamper("sub-ana", store.Perms{}, all, true)
+	if res, _ := f.do(t, "DELETE", "/api/assets", f.keyAna, del); res.StatusCode != 403 {
 		t.Errorf("widened current set: %d", res.StatusCode)
 	}
-	f.store.Tamper("sub-ana", all, all)
-	res, body := f.do(t, "DELETE", "/api/assets", f.keyAna, map[string]any{"ids": []string{AssetID(f.ids["a"])}})
-	if res.StatusCode != 401 || f.m.Trashed(f.ids["a"]) {
+	f.store.Tamper("sub-ana", all, all, true)
+	if res, body := f.do(t, "DELETE", "/api/assets", f.keyAna, del); res.StatusCode != 401 || f.m.Trashed(f.ids["a"]) {
 		t.Errorf("widened granted set: %d %s", res.StatusCode, body)
 	}
 	// With the library already in memory (opened see-only), widening both
-	// columns still doesn't pass: the verified grant is kept with it.
+	// columns with the seal key still doesn't pass: the verified grant is
+	// kept with it.
 	f.relink(t, nil)
 	f.do(t, "GET", "/api/users/me", f.keyAna, nil)
-	f.store.Tamper("sub-ana", all, all)
-	if res, _ := f.do(
-		t,
-		"DELETE",
-		"/api/assets",
-		f.keyAna,
-		map[string]any{"ids": []string{AssetID(f.ids["a"])}},
-	); res.StatusCode != 403 ||
-		f.m.Trashed(f.ids["a"]) {
+	f.store.Tamper("sub-ana", all, all, true)
+	if res, _ := f.do(t, "DELETE", "/api/assets", f.keyAna, del); res.StatusCode != 403 || f.m.Trashed(f.ids["a"]) {
 		t.Errorf("widened with a cached library: %d", res.StatusCode)
+	}
+	// A narrowing can't be undone without the seal key.
+	f.relink(t, all)
+	_ = f.store.Narrow(context.Background(), "sub-ana", store.KeyHash(f.keyAna), store.NewPerms(store.Upload))
+	f.store.Tamper("sub-ana", all, all, false)
+	fav := map[string]any{"ids": []string{AssetID(f.ids["a"])}, "isFavorite": true}
+	if res, _ := f.do(t, "PUT", "/api/assets", f.keyAna, fav); res.StatusCode != 403 {
+		t.Errorf("narrowing undone: %d", res.StatusCode)
+	}
+}
+
+// Errors have Immich 2.0's shape, with a correlation id.
+func TestErrorBodiesLikeImmich(t *testing.T) {
+	f := setup(t)
+	f.relink(t, nil)
+	for _, tc := range []struct {
+		status            int
+		method, path, key string
+	}{
+		{403, "DELETE", "/api/assets", f.keyAna},
+		{401, "GET", "/api/users/me", store.NewKey()},
+		{404, "GET", "/api/assets/" + AssetID(999999), f.keyAna},
+	} {
+		res, body := f.do(t, tc.method, tc.path, tc.key, map[string]any{"ids": []string{}})
+		var got map[string]any
+		_ = json.Unmarshal(body, &got)
+		id, _ := got["correlationId"].(string)
+		if res.StatusCode != tc.status || got["statusCode"] != float64(tc.status) || got["message"] == "" || got["error"] == "" ||
+			!regexp.MustCompile(`^[0-9a-f]{16}$`).MatchString(id) {
+			t.Errorf("%s %s: %d %s", tc.method, tc.path, res.StatusCode, body)
+		}
+	}
+	_, a := f.do(t, "DELETE", "/api/assets", f.keyAna, nil)
+	_, b := f.do(t, "DELETE", "/api/assets", f.keyAna, nil)
+	if string(a) == string(b) {
+		t.Error("correlation ids repeat")
+	}
+	if _, body := f.do(t, "GET", "/api/users/me", f.keyAna, nil); strings.Contains(string(body), "correlationId") {
+		t.Error("a 2xx answer has a correlation id")
 	}
 }
 

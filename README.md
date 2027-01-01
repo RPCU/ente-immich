@@ -83,9 +83,12 @@ of Immich 1.133 and later.
 
 A key is made with **See** (every key) and any of **Upload**, **Change**
 and **Move to trash**. A request the key isn't allowed gets Immich's
-answer, `403 {"message":"Missing required permission: asset.upload","error":"Forbidden","statusCode":403}`,
+answer, `403 {"message":"Missing required permission: asset.upload","error":"Forbidden","statusCode":403,"correlationId":"…"}`,
 before its Ente keys are opened or museum is called. The Immich names are
-those of Immich 2.0's `Permission` enum.
+those of Immich 2.0's `Permission` enum. Every error body has Immich
+2.0's shape (`message`, `error`, `statusCode`, a random `correlationId`).
+Narrowing racing a New key (another tab) says "Your key just changed:
+check its permissions again" instead of saving.
 
 Ids are UUID-shaped (`00000000-0000-4000-8000-<hex Ente id>` for assets,
 `…-a000-…` albums, `…-b000-…` users), since some clients parse them as UUIDs.
@@ -125,11 +128,17 @@ one later), JPEG/PNG/GIF/WebP a real one (720 px, like Ente's).
 - **Permissions per key**, checked before anything else (see Endpoints).
   The set the key was made with is part of the inner layer's associated
   data (`<subject>\x00perms=<sorted names>`), and stored in `granted`; what
-  the key may do now is in `perms`. What counts is `perms ∩ granted`, and
-  also never beyond the set the secrets were opened with (kept with the
-  library in memory). So a database writer can only narrow a key: a
-  widened `perms` is cut back, a changed `granted` makes the secrets
-  refuse to open. Taking a permission away on the page applies at the
+  the key may do now is in `perms`, with `perms_mac`: HMAC-SHA256 (key:
+  HKDF of the seal key, info `ente-immich perms mac v1`) over subject, key
+  hash and `perms`, written by the bridge on connect and on each
+  narrowing. What counts is `perms ∩ granted`, and never beyond the set
+  the secrets were opened with (kept with the library in memory); a
+  missing or wrong MAC makes the key see only (logged with the subject).
+  So a database writer without the seal key can't change a key's
+  permissions at all: not widen them, not undo a narrowing (only take
+  them down to see only, as deleting the row would). With the seal key
+  too, they can restore a narrowed key up to its `granted` set, never
+  beyond: a changed `granted` makes the secrets refuse to open. Taking a permission away on the page applies at the
   next request, no password; adding one needs New key (the master
   password), because the set is locked with the secrets. A row without
   `granted` (from before permissions) asks to connect again.
@@ -174,7 +183,7 @@ one later), JPEG/PNG/GIF/WebP a real one (720 px, like Ente's).
   email, your locked Ente session token and keys (above), the salt, the
   SHA-256 of your API key, when it was made and its activity (last use,
   where from, the app's name, four counters) and its permissions (`granted`,
-  `perms`). Switched-off keys leave a
+  `perms`, `perms_mac`). Switched-off keys leave a
   tombstone (subject, key hash, date) for 180 days, only to explain the
   401. Tables `links` and `tombstones` are created, and new columns added,
   at start (`ADD COLUMN IF NOT EXISTS`). At each start the bridge revokes `CONNECT`/`TEMPORARY` on its database
@@ -259,10 +268,12 @@ one later), JPEG/PNG/GIF/WebP a real one (720 px, like Ente's).
   - *The database alone* (a dump, a backup, another role): emails,
     subjects, key hashes, activity. No Ente token or key: the outer layer
     needs the seal key, the inner one the API key.
-  - *The database and the seal key* (the bridge's Kubernetes secret): the
-    same, and write access to the database only lets keys lose
-    permissions, never gain them. The outer layer opens; the inner one still needs each person's
-    API key, which is stored nowhere.
+  - *The database and the seal key* (the bridge's Kubernetes secret): still
+    no Ente token or key: the outer layer opens, the inner one needs each
+    person's API key, which is stored nowhere. With write access too,
+    they can restore a narrowed key's permissions up to the set it was
+    made with, never beyond. (Write access to the database alone changes
+    no permission: see above.)
   - *The bridge's memory* (a dump of the running pod, root on its node):
     the Ente sessions and keys of people whose apps used their key in the
     last hour, and the photo list and photos being served. That is the

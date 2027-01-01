@@ -13,16 +13,19 @@ import (
 // (with a random seal key).
 type Memory struct {
 	// Now dates links and tombstones (time.Now by default).
-	Now        func() time.Time
-	mu         sync.Mutex
-	sealer     *Sealer
-	links      map[string]*memLink
-	tombstones map[string]tombstone // by key hash
+	Now func() time.Time
+	// BeforeNarrow, if set, runs at the start of Narrow (tests: a New key
+	// racing a narrowing).
+	BeforeNarrow func()
+	mu           sync.Mutex
+	sealer       *Sealer
+	links        map[string]*memLink
+	tombstones   map[string]tombstone // by key hash
 }
 
 type memLink struct {
 	Link
-	keyHash []byte
+	keyHash, mac []byte
 }
 
 type tombstone struct {
@@ -45,6 +48,7 @@ func (m *Memory) copyOf(l *memLink) *Link {
 	c := l.Link
 	c.Granted, c.Perms = ParsePerms(l.Granted.String()), ParsePerms(l.Perms.String())
 	c.HasKey, c.KeyHash = l.keyHash != nil, l.keyHash
+	m.sealer.checkPerms(&c, l.mac)
 	return &c
 }
 
@@ -91,27 +95,38 @@ func (m *Memory) Save(_ context.Context, subject, email string, s ente.Secrets, 
 	m.links[subject] = &memLink{Link: Link{
 		Subject: subject, Email: email, Created: m.Now(), sealed: sealed, salt: salt,
 		Granted: ParsePerms(granted.String()), Perms: ParsePerms(granted.String()),
-	}, keyHash: KeyHash(apiKey)}
+	}, keyHash: KeyHash(apiKey), mac: m.sealer.permsMAC(subject, KeyHash(apiKey), granted)}
 	return nil
 }
 
 // Narrow implements Store.
 func (m *Memory) Narrow(_ context.Context, subject string, keyHash []byte, perms Perms) error {
+	if m.BeforeNarrow != nil {
+		m.BeforeNarrow()
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if l := m.links[subject]; l != nil && bytes.Equal(l.keyHash, keyHash) {
-		l.Perms = perms.And(l.Perms)
+	l := m.links[subject]
+	if l == nil || !bytes.Equal(l.keyHash, keyHash) {
+		return ErrKeyChanged
 	}
+	cur := m.copyOf(l) // MAC checked
+	l.Perms = perms.And(cur.Perms)
+	l.mac = m.sealer.permsMAC(subject, keyHash, l.Perms)
 	return nil
 }
 
 // Tamper sets a link's stored permission columns as a database writer
+// could; withSealKey also writes a valid MAC, as one holding the seal key
 // could (tests).
-func (m *Memory) Tamper(subject string, granted, perms Perms) {
+func (m *Memory) Tamper(subject string, granted, perms Perms, withSealKey bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if l := m.links[subject]; l != nil {
 		l.Granted, l.Perms = granted, perms
+		if withSealKey {
+			l.mac = m.sealer.permsMAC(subject, l.keyHash, perms)
+		}
 	}
 }
 

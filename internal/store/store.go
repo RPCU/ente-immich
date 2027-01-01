@@ -13,6 +13,7 @@ package store
 import (
 	"context"
 	"crypto/hkdf"
+	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
@@ -45,6 +46,9 @@ type Link struct {
 	// locked secrets: Unlock fails if they were changed); Perms what it may
 	// do now, which can only be narrower (Effective).
 	Granted, Perms Perms
+	// PermsTampered says perms didn't match its MAC (changed outside the
+	// bridge): Perms is then empty, i.e. see only.
+	PermsTampered bool
 
 	sealed, salt []byte
 }
@@ -95,6 +99,7 @@ type Store interface {
 	Save(ctx context.Context, subject, email string, s ente.Secrets, apiKey string, granted Perms) error
 	// Narrow takes permissions away from the link of the key with this
 	// hash (the new set is intersected with the current one: never wider).
+	// ErrKeyChanged if the link has another key (or none) by now.
 	Narrow(ctx context.Context, subject string, keyHash []byte, perms Perms) error
 	// MarkBroken marks the link broken if it still has this key (a request
 	// of a replaced key must not break the new one).
@@ -112,6 +117,9 @@ type Store interface {
 	// was and they haven't connected since.
 	ExpiredFor(ctx context.Context, subject string) (*time.Time, error)
 }
+
+// ErrKeyChanged means the link's key changed (New key, Disconnect) meanwhile.
+var ErrKeyChanged = errors.New("the key changed")
 
 // ErrLocked means the secrets don't open with this key.
 var ErrLocked = errors.New("the secrets don't open with this key")
@@ -157,15 +165,40 @@ const (
 	saltSize = 32
 )
 
-// Sealer is the outer layer: ENTE_IMMICH_SEAL_KEY.
-type Sealer struct{ key []byte }
+// Sealer is the outer layer: ENTE_IMMICH_SEAL_KEY. It also authenticates
+// the current permissions (permsMAC), with a key derived from the seal key.
+type Sealer struct{ key, macKey []byte }
 
 // NewSealer takes the 32-byte ENTE_IMMICH_SEAL_KEY.
 func NewSealer(key []byte) (*Sealer, error) {
 	if len(key) != chacha20poly1305.KeySize {
 		return nil, errors.New("the seal key must be 32 bytes")
 	}
-	return &Sealer{key: key}, nil
+	macKey, err := hkdf.Key(sha256.New, key, nil, "ente-immich perms mac v1", 32)
+	if err != nil {
+		return nil, err
+	}
+	return &Sealer{key: key, macKey: macKey}, nil
+}
+
+// permsMAC authenticates a link's current permissions, so a database writer
+// without the seal key can't change them (not even back to a wider set the
+// person narrowed).
+func (z *Sealer) permsMAC(subject string, keyHash []byte, perms Perms) []byte {
+	m := hmac.New(sha256.New, z.macKey)
+	m.Write([]byte(subject))
+	m.Write([]byte{0})
+	m.Write(keyHash)
+	m.Write([]byte{0})
+	m.Write([]byte(perms.String()))
+	return m.Sum(nil)
+}
+
+// checkPerms sets l.Perms to see only when its MAC is missing or wrong.
+func (z *Sealer) checkPerms(l *Link, mac []byte) {
+	if !hmac.Equal(mac, z.permsMAC(l.Subject, l.KeyHash, l.Perms)) {
+		l.Perms, l.PermsTampered = Perms{}, true
+	}
 }
 
 // seal and open are XChaCha20-Poly1305 with a random nonce in front and the

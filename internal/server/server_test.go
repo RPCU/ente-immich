@@ -17,6 +17,7 @@ import (
 	"github.com/RPCU/ente-immich/internal/activity"
 	"github.com/RPCU/ente-immich/internal/auth"
 	"github.com/RPCU/ente-immich/internal/config"
+	"github.com/RPCU/ente-immich/internal/ente"
 	"github.com/RPCU/ente-immich/internal/fakemuseum"
 	"github.com/RPCU/ente-immich/internal/library"
 	"github.com/RPCU/ente-immich/internal/store"
@@ -591,5 +592,21 @@ func TestNarrowAndWiden(t *testing.T) {
 	}
 	if f.keyWorks(t, key) {
 		t.Error("old key kept")
+	}
+}
+
+// A New key (another tab) racing a narrowing: the page says so instead of
+// "Saved".
+func TestNarrowDuringNewKey(t *testing.T) {
+	f := setup(t)
+	f.signIn(t)
+	_, page := f.do(t, "POST", "/link", url.Values{"csrf": {f.csrf}, "password": {"pw"}, "perm": {"upload", "change"}})
+	f.store.BeforeNarrow = func() {
+		f.store.BeforeNarrow = nil
+		_ = f.store.Save(context.Background(), "sub-ana", "ana@example.com", ente.Secrets{}, store.NewKey(), store.NewPerms(store.Change))
+	}
+	_, page = f.post(t, "/perms", "perm", "upload")
+	if !strings.Contains(page, "Your key just changed: check its permissions again.") || strings.Contains(page, "Saved") {
+		t.Errorf("%s", page)
 	}
 }
