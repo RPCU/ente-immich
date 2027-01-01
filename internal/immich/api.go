@@ -20,6 +20,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/RPCU/ente-immich/internal/activity"
 	"github.com/RPCU/ente-immich/internal/ente"
 	"github.com/RPCU/ente-immich/internal/library"
 	"github.com/RPCU/ente-immich/internal/store"
@@ -57,6 +58,10 @@ type Options struct {
 	// UploadDir holds uploads while they are encrypted ("" for the
 	// system's temporary directory).
 	UploadDir string
+	// Activity counts each key's use (nil: a tracker of its own).
+	Activity *activity.Tracker
+	// PageURL is the setup page, named when a key was switched off.
+	PageURL string
 }
 
 // API is the Immich-compatible API.
@@ -75,6 +80,8 @@ type API struct {
 	delay    func(context.Context)
 
 	uploadDir string
+	activity  *activity.Tracker
+	pageURL   string
 	// maxUpload is the largest file taken (library.MaxUpload; tests lower it).
 	maxUpload int64
 
@@ -85,6 +92,9 @@ type API struct {
 
 // New makes the API.
 func New(log *slog.Logger, s store.Store, libs *library.Registry, o Options) *API {
+	if o.Activity == nil {
+		o.Activity = activity.New(nil)
+	}
 	return &API{
 		log: log, store: s, libs: libs, now: time.Now, trusted: o.TrustedProxies,
 		failed:    newLimiter(failedAuthLimit, time.Minute),
@@ -93,6 +103,8 @@ func New(log *slog.Logger, s store.Store, libs *library.Registry, o Options) *AP
 		media:     make(chan struct{}, mediaSlots),
 		uploads:   make(chan struct{}, uploadSlots),
 		uploadDir: o.UploadDir,
+		activity:  o.Activity,
+		pageURL:   o.PageURL,
 		maxUpload: library.MaxUpload,
 		inFlight:  map[string]int{},
 		uploading: map[string]int{},
@@ -317,6 +329,13 @@ func (a *API) authed(next handler) http.HandlerFunc {
 			if !a.invalid.add("all") {
 				a.delay(r.Context())
 			}
+			// A key switched off for lack of use says so (its tombstone
+			// holds no secret), any other is just invalid.
+			if at, err := a.store.ExpiredKey(authCtx, key); err == nil && at != nil {
+				writeJSON(w, http.StatusUnauthorized, message(
+					"This key was switched off after 90 days without use: reconnect at "+a.pageURL))
+				return
+			}
 			writeJSON(w, http.StatusUnauthorized, message("Invalid API key"))
 			return
 		}
@@ -333,15 +352,40 @@ func (a *API) authed(next handler) http.HandlerFunc {
 			writeJSON(w, http.StatusUnauthorized, message(relinkMessage))
 			return
 		}
-		lib := a.libs.Get(link.Subject, link.Secrets)
+		// Only this key opens the person's Ente secrets; they stay in
+		// memory while the key is used (library.IdleTTL).
+		lib, err := a.libs.Get(link.Subject, store.KeyHash(key), func() (ente.Secrets, error) { return a.store.Unlock(link, key) })
+		if err != nil {
+			a.log.Warn("secrets don't open", "sub", link.Subject)
+			writeJSON(w, http.StatusUnauthorized, message(relinkMessage))
+			return
+		}
 		if err := lib.Fresh(authCtx); err != nil {
 			a.failure(authCtx, w, link, err)
 			return
 		}
 		// The handler runs on the request's own context: a video may
 		// stream for longer than the lookup was allowed.
-		next(w, r, caller{link: link, lib: lib})
+		sw := &statusWriter{ResponseWriter: w}
+		next(sw, r, caller{link: link, lib: lib})
+		if sw.status >= 200 && sw.status < 400 {
+			a.activity.Record(link.Subject, kindOf(r), activity.Via(r.Header.Get("X-Forwarded-For")), r.UserAgent())
+		}
 	}
+}
+
+// kindOf says what a request did, for the activity counts.
+func kindOf(r *http.Request) activity.Kind {
+	switch {
+	case r.Method == http.MethodGet || r.Method == http.MethodHead || strings.HasPrefix(r.URL.Path, "/api/search/") ||
+		r.URL.Path == "/api/assets/bulk-upload-check" || r.URL.Path == "/api/assets/exist":
+		return activity.Read
+	case r.Method == http.MethodPost && r.URL.Path == "/api/assets":
+		return activity.Upload
+	case r.Method == http.MethodDelete && r.URL.Path == "/api/assets":
+		return activity.Trash
+	}
+	return activity.Edit
 }
 
 // enter counts a request of the key in flight, refusing past keyInFlight.
@@ -387,10 +431,10 @@ func (a *API) failure(ctx context.Context, w http.ResponseWriter, link *store.Li
 		writeJSON(w, http.StatusNotFound, message("Not found"))
 	case errors.Is(err, ente.ErrUnauthorized):
 		a.log.Warn("ente refused the token", "sub", link.Subject)
-		if err := a.store.MarkBroken(ctx, link.Subject); err != nil {
+		if err := a.store.MarkBroken(ctx, link.Subject, link.KeyHash); err != nil {
 			a.log.Warn("marking link broken", "error", ente.SafeError(err))
 		}
-		a.libs.Forget(link.Subject)
+		a.libs.ForgetKey(link.Subject, link.KeyHash)
 		writeJSON(w, http.StatusUnauthorized, message(relinkMessage))
 	default:
 		a.log.Warn("ente failed", "sub", link.Subject, "error", ente.SafeError(err))

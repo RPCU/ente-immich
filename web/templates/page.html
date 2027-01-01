@@ -22,6 +22,19 @@
     <main class="page">
       <section class="card">
         <h1>{{.Title}}</h1>
+{{- define "connect"}}
+        <form method="post" action="{{.Base}}/link">
+          <input type="hidden" name="csrf" value="{{.CSRF}}">
+          <label>Photos account
+            <input type="text" value="{{.Email}}" disabled>
+          </label>
+          <label>Master password (the one you use on photos.rpcu.io)
+            <input type="password" name="password" autocomplete="current-password" required autofocus>
+          </label>
+          <p class="dim small">Used once, never stored: it unlocks your keys, which the bridge then locks with your new API key. It is always your RPCU account's email: nobody can connect someone else's account.</p>
+          <div class="actions"><button class="btn primary" type="submit">{{if .Rekey}}Make a new key{{else}}Connect{{end}}</button></div>
+        </form>
+{{- end}}
 {{- define "powers"}}
         <h2>What the API key allows</h2>
         <ul class="apps">
@@ -53,14 +66,34 @@
         <p class="dim small">Shown only now: copy it into your apps. If you lose it, make a new one.</p>
   {{- end}}
 
-  {{- if and .Linked (not .Broken)}}
+  {{- if .NeedCode}}
+        <h2>Two-factor code</h2>
+        <form method="post" action="{{.Base}}/link/code">
+          <input type="hidden" name="csrf" value="{{.CSRF}}">
+          <label>Code from your authenticator app
+            <input type="text" name="code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" required autofocus>
+          </label>
+          <div class="actions"><button class="btn primary" type="submit">Connect</button></div>
+        </form>
+        <form method="post" action="{{.Base}}/link/cancel"><input type="hidden" name="csrf" value="{{.CSRF}}"><button class="btn" type="submit">Start over</button></form>
+  {{- else if .Rekey}}
+        <h2>New API key</h2>
+        <p>Enter your master password again to make a new key: RPCU can't unlock your keys without your key or your password.</p>
+        <p class="dim small">The current key keeps working until the new one is made.</p>
+        {{- template "connect" .}}
+        <form method="get" action="{{.Base}}"><button class="btn" type="submit">Cancel</button></form>
+  {{- else if and .Linked (not .Broken)}}
         {{- if not .APIKey}}
         <dl class="status">
           <dt>Photos account</dt><dd>{{.Email}}</dd>
-          <dt>Connected since</dt><dd>{{date .Since}}</dd>
-          <dt>Photos</dt><dd>{{if .Synced}}{{.Photos}} (read {{date .LastSync}}){{else}}read on first use{{end}}</dd>
-          <dt>API key</dt><dd>{{if .HasKey}}made (shown only once){{else}}none: make one below{{end}}</dd>
+          <dt>Key made</dt><dd>{{date .Since}}</dd>
+          <dt>Last used</dt><dd>{{if .LastUsed}}{{.LastUsed}}, by {{with .Activity.App}}{{.}}{{else}}an unnamed app{{end}}, {{.Activity.Via}}{{else}}never used yet{{end}}</dd>
+          <dt>Since then</dt><dd>{{.Activity.Reads}} reads, {{.Activity.Uploads}} uploads, {{.Activity.Edits}} changes, {{.Activity.Trashed}} moves to trash</dd>
+          {{- if .Synced}}
+          <dt>Photos</dt><dd>{{.Photos}} (read {{date .LastSync}})</dd>
+          {{- end}}
         </dl>
+        <p class="dim small">The key switches itself off after 90 days without use.</p>
         {{- end}}
         <h2>In your apps</h2>
         <p class="dim small">Each app asks for an <b>Immich server address</b> and an <b>API key</b>. Pick the address for where the app runs:</p>
@@ -80,33 +113,15 @@
           <form class="inline" method="post" action="{{.Base}}/key"><input type="hidden" name="csrf" value="{{.CSRF}}"><button class="btn" type="submit">New key</button></form>
           <form class="inline" method="post" action="{{.Base}}/unlink"><input type="hidden" name="csrf" value="{{.CSRF}}"><button class="btn danger" type="submit">Disconnect</button></form>
         </div>
-  {{- else if .NeedCode}}
-        <h2>Two-factor code</h2>
-        <form method="post" action="{{.Base}}/link/code">
-          <input type="hidden" name="csrf" value="{{.CSRF}}">
-          <label>Code from your authenticator app
-            <input type="text" name="code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" required autofocus>
-          </label>
-          <div class="actions"><button class="btn primary" type="submit">Connect</button></div>
-        </form>
-        <form method="post" action="{{.Base}}/link/cancel"><input type="hidden" name="csrf" value="{{.CSRF}}"><button class="btn" type="submit">Start over</button></form>
   {{- else}}
         {{- if .Broken}}
-        <p class="problem">Ente no longer accepts the bridge's connection (your password changed, or the session was ended in RPCU Photos). Connect again: your apps keep their key.</p>
+        <p class="problem">Ente no longer accepts the bridge's connection (your password changed, or the session was ended in RPCU Photos). Connect again: you get a new key to put in your apps.</p>
+        {{- else if not .Expired.IsZero}}
+        <p class="problem">Your key was switched off on {{day .Expired}} after 90 days without use. Connect again to get a new one.</p>
         {{- else}}
         <p>Connect your RPCU Photos account to get an API key for Dawarich, TREK and other Immich apps.</p>
         {{- end}}
-        <form method="post" action="{{.Base}}/link">
-          <input type="hidden" name="csrf" value="{{.CSRF}}">
-          <label>Photos account
-            <input type="text" value="{{.Email}}" disabled>
-          </label>
-          <label>Master password (the one you use on photos.rpcu.io)
-            <input type="password" name="password" autocomplete="current-password" required autofocus>
-          </label>
-          <p class="dim small">Used once to connect, never stored. It is always your RPCU account's email: nobody can connect someone else's account.</p>
-          <div class="actions"><button class="btn primary" type="submit">Connect</button></div>
-        </form>
+        {{- template "connect" .}}
         {{- template "powers"}}
   {{- end}}
 {{- end}}

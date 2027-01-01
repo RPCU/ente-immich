@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/RPCU/ente-immich/internal/activity"
 	"github.com/RPCU/ente-immich/internal/ente"
 	"github.com/RPCU/ente-immich/internal/fakemuseum"
 	"github.com/RPCU/ente-immich/internal/library"
@@ -41,8 +42,13 @@ type fixture struct {
 	logs   *bytes.Buffer
 	keyAna string
 	keyBo  string
-	ids    map[string]int64
-	albums map[string]int64
+	// tokenAna is ana's Ente token, as text (the library's copy is wiped
+	// on drop).
+	tokenAna string
+	act      *activity.Tracker
+	clock    time.Time
+	ids      map[string]int64
+	albums   map[string]int64
 }
 
 // setup links ana (camera roll, archived album, hidden collection,
@@ -81,6 +87,9 @@ func setup(t *testing.T) *fixture {
 			t.Fatal(err)
 		}
 		*key = store.NewKey()
+		if email == "ana@example.com" {
+			f.tokenAna = base64.URLEncoding.EncodeToString(s.Token)
+		}
 		if err := f.store.Save(context.Background(), "sub-"+strings.Split(email, "@")[0], email, s, *key); err != nil {
 			t.Fatal(err)
 		}
@@ -92,11 +101,16 @@ func setup(t *testing.T) *fixture {
 		}
 		return a
 	}
+	f.clock = day(20)
+	f.act = activity.New(func() time.Time { return f.clock })
 	f.api = New(
 		slog.New(slog.NewJSONHandler(f.logs, &slog.HandlerOptions{ReplaceAttr: noTime})),
 		f.store,
 		libs,
-		Options{TrustedProxies: []netip.Prefix{netip.MustParsePrefix("127.0.0.0/8")}},
+		Options{
+			TrustedProxies: []netip.Prefix{netip.MustParsePrefix("127.0.0.0/8")},
+			Activity:       f.act, PageURL: "https://photos-code.example/apps",
+		},
 	)
 	f.srv = httptest.NewServer(f.api.Handler())
 	t.Cleanup(f.srv.Close)
@@ -356,8 +370,7 @@ func TestLogsHoldNoSecrets(t *testing.T) {
 	if !strings.Contains(logs, `"route":"POST /api/search/metadata"`) {
 		t.Fatalf("no request log: %s", logs)
 	}
-	link, _ := f.store.Get(context.Background(), "sub-ana")
-	for _, secret := range []string{f.keyAna, "rpcu_imm_", "wrongkey", base64.URLEncoding.EncodeToString(link.Secrets.Token), "a.jpg", "48.85", "2.35", "Paris", "?"} {
+	for _, secret := range []string{f.keyAna, "rpcu_imm_", "wrongkey", f.tokenAna, "a.jpg", "48.85", "2.35", "Paris", "?"} {
 		if strings.Contains(logs, secret) {
 			t.Errorf("logs contain %q: %s", secret, logs)
 		}

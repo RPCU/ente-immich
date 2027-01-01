@@ -63,6 +63,8 @@ type Library struct {
 	lastSync time.Time
 	// infos summarises each album, computed once per sync.
 	infos map[int64]AlbumInfo
+	// wiped is set once the keys are gone: the library is never used again.
+	wiped bool
 
 	macs macCache
 }
@@ -87,15 +89,27 @@ func (l *Library) Fresh(ctx context.Context) error {
 	return l.sync(ctx)
 }
 
+// ErrWiped means the library was dropped while a request used it.
+var ErrWiped = errors.New("the library was dropped")
+
 func (l *Library) fresh() bool {
 	l.mu.RLock()
 	defer l.mu.RUnlock()
 	return !l.lastSync.IsZero() && l.now().Sub(l.lastSync) < MaxAge
 }
 
+func (l *Library) isWiped() bool {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	return l.wiped
+}
+
 // sync fetches what changed since the last sync. It works on copies and
 // swaps them in at the end, so a failed sync changes nothing.
 func (l *Library) sync(ctx context.Context) error {
+	if l.isWiped() {
+		return ErrWiped
+	}
 	l.mu.RLock()
 	albums := make(map[int64]*album, len(l.albums))
 	for id, a := range l.albums {
@@ -445,30 +459,72 @@ func (l *Library) Stats() Stats {
 	return s
 }
 
-// Registry holds the libraries of linked people, by Zitadel subject.
+// IdleTTL is how long a library (and the Ente secrets it holds) stays in
+// memory after its last request.
+const IdleTTL = time.Hour
+
+// Registry holds the libraries of people whose apps used their key in the
+// last IdleTTL, by Zitadel subject. Secrets are opened with the API key on
+// the first request (the server can't open them at rest), so nothing here
+// runs without a request: a library is refreshed only by requests, and
+// dropped, its keys wiped, after IdleTTL without any (Sweep), on
+// Disconnect and on New key (Forget).
 type Registry struct {
 	museum Museum
 	now    func() time.Time
 
 	mu   sync.Mutex
-	libs map[string]*Library
+	libs map[string]*cached
+}
+
+type cached struct {
+	lib     *Library
+	keyHash []byte
+	used    time.Time
 }
 
 // NewRegistry makes an empty registry.
 func NewRegistry(m Museum) *Registry {
-	return &Registry{museum: m, now: time.Now, libs: map[string]*Library{}}
+	return &Registry{museum: m, now: time.Now, libs: map[string]*cached{}}
 }
 
-// Get returns the person's library, made with these secrets if new. A new
-// token (relink) starts a new library.
-func (r *Registry) Get(subject string, s ente.Secrets) *Library {
+// SetClock replaces the registry's clock (tests).
+func (r *Registry) SetClock(now func() time.Time) { r.now = now }
+
+// Get returns the person's library for the key with this hash, opening the
+// secrets with unlock when it isn't in memory (or was made with another
+// key).
+func (r *Registry) Get(subject string, keyHash []byte, unlock func() (ente.Secrets, error)) (*Library, error) {
+	r.mu.Lock()
+	if c := r.libs[subject]; c != nil && string(c.keyHash) == string(keyHash) {
+		c.used = r.now()
+		r.mu.Unlock()
+		return c.lib, nil
+	}
+	r.mu.Unlock()
+	s, err := unlock()
+	if err != nil {
+		return nil, err
+	}
+	return r.Put(subject, keyHash, s), nil
+}
+
+// Put keeps a library made with these secrets for the key with this hash
+// (after connecting: the secrets are in memory already), replacing and
+// wiping any other.
+func (r *Registry) Put(subject string, keyHash []byte, s ente.Secrets) *Library {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if l := r.libs[subject]; l != nil && string(l.secrets.Token) == string(s.Token) {
-		return l
+	if c := r.libs[subject]; c != nil {
+		if string(c.keyHash) == string(keyHash) {
+			c.used = r.now()
+			wipeSecrets(s)
+			return c.lib
+		}
+		c.lib.wipe()
 	}
 	l := newLibrary(r.museum, s, r.now)
-	r.libs[subject] = l
+	r.libs[subject] = &cached{lib: l, keyHash: append([]byte(nil), keyHash...), used: r.now()}
 	return l
 }
 
@@ -476,12 +532,97 @@ func (r *Registry) Get(subject string, s ente.Secrets) *Library {
 func (r *Registry) Peek(subject string) *Library {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return r.libs[subject]
+	if c := r.libs[subject]; c != nil {
+		return c.lib
+	}
+	return nil
 }
 
-// Forget drops the person's library and its keys (unlink, relink).
+// Forget drops the person's library and wipes its keys (Disconnect, New
+// key, a refused token, an expired key).
 func (r *Registry) Forget(subject string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	delete(r.libs, subject)
+	if c := r.libs[subject]; c != nil {
+		c.lib.wipe()
+		delete(r.libs, subject)
+	}
+}
+
+// ForgetKey is Forget, only if the library was opened with the key of
+// this hash (a replaced key's failure must not drop the new one's).
+func (r *Registry) ForgetKey(subject string, keyHash []byte) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if c := r.libs[subject]; c != nil && string(c.keyHash) == string(keyHash) {
+		c.lib.wipe()
+		delete(r.libs, subject)
+	}
+}
+
+// Sweep drops the libraries unused for IdleTTL; it returns how many.
+func (r *Registry) Sweep() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	n := 0
+	for subject, c := range r.libs {
+		if r.now().Sub(c.used) >= IdleTTL {
+			c.lib.wipe()
+			delete(r.libs, subject)
+			n++
+		}
+	}
+	return n
+}
+
+// Run sweeps every minute until ctx ends.
+func (r *Registry) Run(ctx context.Context) {
+	t := time.NewTicker(time.Minute)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			r.Sweep()
+		}
+	}
+}
+
+// Secrets returns the library's Ente secrets (to log the session out).
+func (l *Library) Secrets() ente.Secrets { return l.secrets }
+
+// wipe zeroes the library's keys and drops its list. Best effort: Go may
+// have copied key bytes (decryption buffers, the garbage collector), and a
+// request still running on it fails rather than reading.
+func (l *Library) wipe() {
+	l.syncMu.Lock()
+	defer l.syncMu.Unlock()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	wipeSecrets(l.secrets)
+	for _, a := range l.albums {
+		zero(a.Key)
+	}
+	for _, e := range l.files {
+		zero(e.photo.Key)
+	}
+	l.albums, l.files, l.infos = map[int64]*album{}, map[int64]*entry{}, nil
+	l.lastSync = time.Time{}
+	l.wiped = true
+	l.macs.mu.Lock()
+	l.macs.files = map[int64][][]byte{}
+	l.macs.mu.Unlock()
+}
+
+func wipeSecrets(s ente.Secrets) {
+	zero(s.Token)
+	zero(s.MasterKey)
+	zero(s.SecretKey)
+}
+
+func zero(b []byte) {
+	for i := range b {
+		b[i] = 0
+	}
 }

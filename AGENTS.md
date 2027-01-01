@@ -12,7 +12,9 @@
   decrypted list, searches, media; `write.go`, `albums_write.go`,
   `upload.go`: changes, done the way Ente's web app does them),
   `internal/media` (kind, JPEG EXIF, thumbnails),
-  `internal/store` (links, sealed secrets, key hashes), `internal/server`
+  `internal/store` (links with secrets locked by the API key and the seal
+  key, key hashes, activity, tombstones), `internal/activity` (per-key
+  counts flushed each minute, 90-day expiry), `internal/server`
   (setup page, port 8080, under `BASE_PATH`), `internal/immich` (the API,
   port 8081; writes in `upload.go`, `edit.go`, `albumsw.go`),
   `internal/fakemuseum` (tests only; `writes.go` applies museum's rules).
@@ -64,6 +66,17 @@ devenv shell -- bash -c 'gofumpt -l . && golines --max-len=160 --dry-run . && go
 - Media is inline only for the types in `immich.inlineTypes`; everything
   else is an `application/octet-stream` attachment.
 - A valid API key is looked up before any failed-auth limit applies.
+- Only the API key opens a person's Ente secrets (`store.Unlock`; inner
+  HKDF layer from the key, outer `ENTE_IMMICH_SEAL_KEY`). Nothing may need
+  them without a request: no background job, no code path that opens a
+  link without its key. They live only in `library.Registry` (dropped and
+  wiped after `IdleTTL` unused, on New key, Disconnect and expiry). New
+  key = the connect flow again (password, TOTP); Disconnect works without
+  secrets. Don't store the key, derived keys or plaintext secrets anywhere.
+- Activity: `activity.Tracker` in memory, written at most each minute and
+  at shutdown; never a database write per request. Schema changes are
+  idempotent statements appended to `store.migrations`
+  (`ADD COLUMN IF NOT EXISTS`), never edits of earlier ones.
 - Port 8080 routes only `BASE_PATH` and `/healthz` (never `/api`); 8081 only
   `/api` and `/healthz` (tests).
 - Pushing to `main` builds `zot.rpcu.io/public/ente-immich:<8-char SHA>`

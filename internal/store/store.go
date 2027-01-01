@@ -1,11 +1,18 @@
 // Package store keeps the links between RPCU accounts (Zitadel subjects) and
-// Ente accounts in the bridge's own database. The Ente secrets are sealed
-// (XChaCha20-Poly1305, bound to the subject) with ENTE_IMMICH_SEAL_KEY; API
-// keys are kept only as SHA-256 hashes.
+// Ente accounts in the bridge's own database.
+//
+// A person's Ente secrets (session token and keys) are locked twice:
+// inside, with a key derived from their API key (HKDF-SHA256 over the key's
+// 32 random bytes and a per-row salt), so only a request carrying the API key
+// can open them; outside, with ENTE_IMMICH_SEAL_KEY. Both layers are
+// XChaCha20-Poly1305 bound to the subject. The database alone, the database
+// with the seal key, or the API key alone open nothing. API keys are looked
+// up by SHA-256 (see KeyHash).
 package store
 
 import (
 	"context"
+	"crypto/hkdf"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
@@ -14,37 +21,77 @@ import (
 	"strings"
 	"time"
 
-	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgxpool"
 	"golang.org/x/crypto/chacha20poly1305"
 
 	"github.com/RPCU/ente-immich/internal/ente"
 )
 
-// Link is one person's link.
+// Link is one person's link, without its secrets: Unlock opens them with the
+// API key.
 type Link struct {
 	Subject string
 	Email   string
-	Secrets ente.Secrets
-	// Broken is set when museum refused the token: the person must relink.
+	// Broken is set when museum refused the token, or the row can't be
+	// unlocked (an old format): the person must connect again.
 	Broken bool
-	// HasKey says an API key exists (it is never readable again).
-	HasKey bool
-	// Created is when the person linked.
-	Created time.Time
+	// HasKey says an API key exists (it is never readable again);
+	// KeyHash is its SHA-256.
+	HasKey  bool
+	KeyHash []byte
+	// Created is when the person connected (and the key was made).
+	Created  time.Time
+	Activity Activity
+
+	sealed, salt []byte
+}
+
+// Activity is how a link's key was used since it was made.
+type Activity struct {
+	LastUsed time.Time
+	// Via is "inside RPCU" or "internet"; App the last app's name.
+	Via, App                       string
+	Reads, Uploads, Edits, Trashed int64
+}
+
+// Add merges newer activity d into a.
+func (a Activity) Add(d Activity) Activity {
+	if d.LastUsed.After(a.LastUsed) {
+		a.LastUsed, a.Via, a.App = d.LastUsed, d.Via, d.App
+	}
+	a.Reads += d.Reads
+	a.Uploads += d.Uploads
+	a.Edits += d.Edits
+	a.Trashed += d.Trashed
+	return a
 }
 
 // Store is where links live. *Postgres is the real one.
 type Store interface {
 	Get(ctx context.Context, subject string) (*Link, error)
 	ByKey(ctx context.Context, apiKey string) (*Link, error)
+	// Unlock opens a link's Ente secrets with its API key.
+	Unlock(l *Link, apiKey string) (ente.Secrets, error)
+	// Save links the person with a new API key, replacing any link they had.
 	Save(ctx context.Context, subject, email string, s ente.Secrets, apiKey string) error
-	// Relink replaces the secrets of an existing link and keeps its key.
-	Relink(ctx context.Context, subject, email string, s ente.Secrets) error
-	SetKey(ctx context.Context, subject, apiKey string) error
-	MarkBroken(ctx context.Context, subject string) error
+	// MarkBroken marks the link broken if it still has this key (a request
+	// of a replaced key must not break the new one).
+	MarkBroken(ctx context.Context, subject string, keyHash []byte) error
 	Delete(ctx context.Context, subject string) error
+	// AddActivity adds activity to links (by subject).
+	AddActivity(ctx context.Context, by map[string]Activity) error
+	// Expire deletes the links unused since unusedSince, keeping a tombstone
+	// of each key, and forgets tombstones older than forgetBefore. It
+	// returns the subjects of the deleted links.
+	Expire(ctx context.Context, unusedSince, forgetBefore time.Time) ([]string, error)
+	// ExpiredKey says when this key was switched off (nil: it wasn't).
+	ExpiredKey(ctx context.Context, apiKey string) (*time.Time, error)
+	// ExpiredFor says when the person's last key was switched off, if it
+	// was and they haven't connected since.
+	ExpiredFor(ctx context.Context, subject string) (*time.Time, error)
 }
+
+// ErrLocked means the secrets don't open with this key.
+var ErrLocked = errors.New("the secrets don't open with this key")
 
 // keyPrefix marks the bridge's API keys, so a leaked one is recognisable.
 const keyPrefix = "rpcu_imm_"
@@ -56,21 +103,35 @@ func NewKey() string {
 	return keyPrefix + base64.RawURLEncoding.EncodeToString(b)
 }
 
-// KeyHash is how an API key is stored and looked up. The keys are random
-// 256-bit values, so a plain SHA-256 is enough.
+// KeyHash is how an API key is stored and looked up. The keys are 256-bit
+// random values, so a plain SHA-256 can't be brute-forced, and it reveals
+// nothing useful about the HKDF key derived from the same bytes: SHA-256 of
+// the whole key string and HKDF-SHA256 (with a per-row salt and its own
+// info) are independent functions of a secret nobody can guess.
 func KeyHash(apiKey string) []byte {
 	h := sha256.Sum256([]byte(apiKey))
 	return h[:]
 }
 
-// ValidKey says an API key has the bridge's shape (checked before any lookup).
-func ValidKey(apiKey string) bool {
+// keyBytes returns the random part of an API key.
+func keyBytes(apiKey string) ([]byte, bool) {
 	rest, ok := strings.CutPrefix(apiKey, keyPrefix)
 	b, err := base64.RawURLEncoding.DecodeString(rest)
-	return ok && err == nil && len(b) == 32
+	return b, ok && err == nil && len(b) == 32
 }
 
-// Sealer encrypts and decrypts the stored Ente secrets.
+// ValidKey says an API key has the bridge's shape (checked before any lookup).
+func ValidKey(apiKey string) bool {
+	_, ok := keyBytes(apiKey)
+	return ok
+}
+
+const (
+	hkdfInfo = "ente-immich secrets v2"
+	saltSize = 32
+)
+
+// Sealer is the outer layer: ENTE_IMMICH_SEAL_KEY.
 type Sealer struct{ key []byte }
 
 // NewSealer takes the 32-byte ENTE_IMMICH_SEAL_KEY.
@@ -81,154 +142,96 @@ func NewSealer(key []byte) (*Sealer, error) {
 	return &Sealer{key: key}, nil
 }
 
-// Seal encrypts s for subject: the blob only opens for the same subject.
-func (z *Sealer) Seal(subject string, s ente.Secrets) ([]byte, error) {
-	aead, err := chacha20poly1305.NewX(z.key)
+// seal and open are XChaCha20-Poly1305 with a random nonce in front and the
+// subject as associated data: a blob only opens for the same subject.
+func seal(key []byte, subject string, plain []byte) ([]byte, error) {
+	aead, err := chacha20poly1305.NewX(key)
 	if err != nil {
 		return nil, err
 	}
-	plain, err := json.Marshal(s)
-	if err != nil {
-		return nil, err
-	}
-	nonce := make([]byte, aead.NonceSize())
+	nonce := make([]byte, aead.NonceSize(), aead.NonceSize()+len(plain)+aead.Overhead())
 	if _, err := rand.Read(nonce); err != nil {
 		return nil, err
 	}
 	return aead.Seal(nonce, nonce, plain, []byte(subject)), nil
 }
 
-// Open decrypts what Seal made for subject.
-func (z *Sealer) Open(subject string, blob []byte) (ente.Secrets, error) {
-	var s ente.Secrets
-	aead, err := chacha20poly1305.NewX(z.key)
+func open(key []byte, subject string, blob []byte) ([]byte, error) {
+	aead, err := chacha20poly1305.NewX(key)
 	if err != nil {
-		return s, err
+		return nil, err
 	}
 	if len(blob) < aead.NonceSize()+aead.Overhead() {
-		return s, errors.New("sealed secrets are too short")
+		return nil, ErrLocked
 	}
 	plain, err := aead.Open(nil, blob[:aead.NonceSize()], blob[aead.NonceSize():], []byte(subject))
 	if err != nil {
-		return s, errors.New("sealed secrets don't open (wrong seal key?)")
+		return nil, ErrLocked
 	}
-	return s, json.Unmarshal(plain, &s)
+	return plain, nil
 }
 
-// Postgres is the real store.
-type Postgres struct {
-	pool   *pgxpool.Pool
-	sealer *Sealer
+// innerKey derives the inner layer's key from the API key and the row's salt.
+func innerKey(apiKey string, salt []byte) ([]byte, error) {
+	ikm, ok := keyBytes(apiKey)
+	if !ok || len(salt) != saltSize {
+		return nil, ErrLocked
+	}
+	defer wipe(ikm)
+	return hkdf.Key(sha256.New, ikm, salt, hkdfInfo, chacha20poly1305.KeySize)
 }
 
-const schema = `
-CREATE TABLE IF NOT EXISTS links (
-  subject    text PRIMARY KEY,
-  email      text NOT NULL,
-  sealed     bytea NOT NULL,
-  key_hash   bytea UNIQUE,
-  broken     boolean NOT NULL DEFAULT false,
-  created_at timestamptz NOT NULL DEFAULT now(),
-  updated_at timestamptz NOT NULL DEFAULT now()
-)`
-
-// lockDown keeps other roles of the cluster out of the bridge's database
-// (the owner runs it at every start; it changes nothing the second time).
-const lockDown = `DO $$ BEGIN EXECUTE format('REVOKE CONNECT, TEMPORARY ON DATABASE %I FROM PUBLIC', current_database()); END $$`
-
-// Open connects and creates the table if needed. The DSN goes to pgx as it
-// is: sslmode, sslrootcert and the rest are pgx's own (e.g.
-// sslmode=verify-full&sslrootcert=/etc/ente-postgres-ca/ca.crt).
-func Open(ctx context.Context, dsn string, sealer *Sealer) (*Postgres, error) {
-	cfg, err := pgxpool.ParseConfig(dsn)
+// lock encrypts s with the API key (inside) and the seal key (outside),
+// with a new salt.
+func (z *Sealer) lock(subject, apiKey string, s ente.Secrets) (sealed, salt []byte, err error) {
+	salt = make([]byte, saltSize)
+	if _, err := rand.Read(salt); err != nil {
+		return nil, nil, err
+	}
+	k, err := innerKey(apiKey, salt)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	cfg.MaxConns = 4
-	pool, err := pgxpool.NewWithConfig(ctx, cfg)
+	defer wipe(k)
+	plain, err := json.Marshal(s)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	for _, stmt := range []string{schema, lockDown, `REVOKE ALL ON SCHEMA public FROM PUBLIC`} {
-		if _, err := pool.Exec(ctx, stmt); err != nil {
-			pool.Close()
-			return nil, err
-		}
-	}
-	return &Postgres{pool: pool, sealer: sealer}, nil
-}
-
-// Close closes the pool.
-func (p *Postgres) Close() { p.pool.Close() }
-
-func (p *Postgres) scan(row pgx.Row) (*Link, error) {
-	var l Link
-	var sealed []byte
-	err := row.Scan(&l.Subject, &l.Email, &sealed, &l.Broken, &l.HasKey, &l.Created)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, nil
-	}
+	defer wipe(plain)
+	inner, err := seal(k, subject, plain)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	if l.Secrets, err = p.sealer.Open(l.Subject, sealed); err != nil {
-		return nil, err
-	}
-	return &l, nil
+	sealed, err = seal(z.key, subject, inner)
+	return sealed, salt, err
 }
 
-const columns = `subject, email, sealed, broken, key_hash IS NOT NULL, created_at`
-
-// Get returns the person's link, or nil.
-func (p *Postgres) Get(ctx context.Context, subject string) (*Link, error) {
-	return p.scan(p.pool.QueryRow(ctx, `SELECT `+columns+` FROM links WHERE subject = $1`, subject))
-}
-
-// ByKey returns the link an API key belongs to, or nil.
-func (p *Postgres) ByKey(ctx context.Context, apiKey string) (*Link, error) {
-	if !ValidKey(apiKey) {
-		return nil, nil
-	}
-	return p.scan(p.pool.QueryRow(ctx, `SELECT `+columns+` FROM links WHERE key_hash = $1`, KeyHash(apiKey)))
-}
-
-// Save links (or relinks) the person, with a new API key.
-func (p *Postgres) Save(ctx context.Context, subject, email string, s ente.Secrets, apiKey string) error {
-	sealed, err := p.sealer.Seal(subject, s)
+// unlock opens what lock made. Both the seal key and the API key are needed.
+func (z *Sealer) unlock(subject, apiKey string, sealed, salt []byte) (ente.Secrets, error) {
+	var s ente.Secrets
+	inner, err := open(z.key, subject, sealed)
 	if err != nil {
-		return err
+		return s, err
 	}
-	_, err = p.pool.Exec(ctx, `
-INSERT INTO links (subject, email, sealed, key_hash) VALUES ($1, $2, $3, $4)
-ON CONFLICT (subject) DO UPDATE SET email = $2, sealed = $3, key_hash = $4, broken = false, created_at = now(), updated_at = now()`,
-		subject, email, sealed, KeyHash(apiKey))
-	return err
-}
-
-// Relink replaces the person's Ente secrets, keeping the API key.
-func (p *Postgres) Relink(ctx context.Context, subject, email string, s ente.Secrets) error {
-	sealed, err := p.sealer.Seal(subject, s)
+	k, err := innerKey(apiKey, salt)
 	if err != nil {
-		return err
+		return s, err
 	}
-	_, err = p.pool.Exec(ctx, `UPDATE links SET email = $2, sealed = $3, broken = false, updated_at = now() WHERE subject = $1`, subject, email, sealed)
-	return err
+	defer wipe(k)
+	plain, err := open(k, subject, inner)
+	if err != nil {
+		return s, err
+	}
+	defer wipe(plain)
+	if err := json.Unmarshal(plain, &s); err != nil {
+		return s, ErrLocked
+	}
+	return s, nil
 }
 
-// SetKey replaces the person's API key (the old one stops working).
-func (p *Postgres) SetKey(ctx context.Context, subject, apiKey string) error {
-	_, err := p.pool.Exec(ctx, `UPDATE links SET key_hash = $2, updated_at = now() WHERE subject = $1`, subject, KeyHash(apiKey))
-	return err
-}
-
-// MarkBroken records that museum refused the person's token.
-func (p *Postgres) MarkBroken(ctx context.Context, subject string) error {
-	_, err := p.pool.Exec(ctx, `UPDATE links SET broken = true, updated_at = now() WHERE subject = $1`, subject)
-	return err
-}
-
-// Delete removes everything about the person.
-func (p *Postgres) Delete(ctx context.Context, subject string) error {
-	_, err := p.pool.Exec(ctx, `DELETE FROM links WHERE subject = $1`, subject)
-	return err
+// wipe zeroes b (best effort: Go may have copied it, see the README).
+func wipe(b []byte) {
+	for i := range b {
+		b[i] = 0
+	}
 }

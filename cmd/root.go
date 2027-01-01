@@ -10,9 +10,11 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 
+	"github.com/RPCU/ente-immich/internal/activity"
 	"github.com/RPCU/ente-immich/internal/auth"
 	"github.com/RPCU/ente-immich/internal/config"
 	"github.com/RPCU/ente-immich/internal/ente"
@@ -76,11 +78,25 @@ func serve(log *slog.Logger) error {
 	}
 	museum := ente.New(cfg.EnteAPI, nil, cfg.StorageHosts)
 	libs := library.NewRegistry(museum)
-	page, err := server.New(cfg, log, a, museum, db, libs)
+	act := activity.New(nil)
+	page, err := server.New(cfg, log, a, museum, db, libs, act)
 	if err != nil {
 		return err
 	}
-	api := immich.New(log, db, libs, immich.Options{TrustedProxies: cfg.TrustedProxies, UploadDir: cfg.UploadDir})
+	api := immich.New(log, db, libs, immich.Options{
+		TrustedProxies: cfg.TrustedProxies, UploadDir: cfg.UploadDir,
+		Activity: act, PageURL: cfg.PublicURL + cfg.BasePath,
+	})
+	// Drop libraries (and the keys they hold) an hour after their last
+	// request; write activity every minute; switch off keys unused for 90
+	// days. The last activity is written at shutdown, after the servers
+	// stop.
+	jobs, stopJobs := context.WithCancel(context.Background())
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() { defer wg.Done(); libs.Run(jobs) }()
+	go func() { defer wg.Done(); act.Run(jobs, db, log, libs.Forget) }()
+	defer func() { stopJobs(); wg.Wait() }()
 	servers := []*http.Server{
 		newServer(":"+cfg.Port, page.Handler(), 30*time.Second, log),
 		// JSON answers get 3 minutes (a first sync of a large library);

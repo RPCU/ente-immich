@@ -1,20 +1,23 @@
 package store
 
 import (
+	"bytes"
 	"context"
-	"crypto/subtle"
 	"sync"
 	"time"
 
 	"github.com/RPCU/ente-immich/internal/ente"
 )
 
-// Memory is a Store for tests.
+// Memory is a Store for tests. It locks secrets exactly like Postgres
+// (with a random seal key).
 type Memory struct {
-	// Now dates new links (time.Now by default).
-	Now   func() time.Time
-	mu    sync.Mutex
-	links map[string]*memLink
+	// Now dates links and tombstones (time.Now by default).
+	Now        func() time.Time
+	mu         sync.Mutex
+	sealer     *Sealer
+	links      map[string]*memLink
+	tombstones map[string]tombstone // by key hash
 }
 
 type memLink struct {
@@ -22,12 +25,25 @@ type memLink struct {
 	keyHash []byte
 }
 
+type tombstone struct {
+	subject string
+	at      time.Time
+}
+
 // NewMemory makes an empty in-memory store.
-func NewMemory() *Memory { return &Memory{Now: time.Now, links: map[string]*memLink{}} }
+func NewMemory() *Memory {
+	z, _ := NewSealer(randomKey())
+	return &Memory{Now: time.Now, sealer: z, links: map[string]*memLink{}, tombstones: map[string]tombstone{}}
+}
+
+func randomKey() []byte {
+	b, _ := keyBytes(NewKey())
+	return b
+}
 
 func (m *Memory) copyOf(l *memLink) *Link {
 	c := l.Link
-	c.HasKey = l.keyHash != nil
+	c.HasKey, c.KeyHash = l.keyHash != nil, l.keyHash
 	return &c
 }
 
@@ -50,46 +66,35 @@ func (m *Memory) ByKey(_ context.Context, apiKey string) (*Link, error) {
 	defer m.mu.Unlock()
 	h := KeyHash(apiKey)
 	for _, l := range m.links {
-		if l.keyHash != nil && subtle.ConstantTimeCompare(l.keyHash, h) == 1 {
+		if bytes.Equal(l.keyHash, h) {
 			return m.copyOf(l), nil
 		}
 	}
 	return nil, nil
 }
 
+// Unlock implements Store.
+func (m *Memory) Unlock(l *Link, apiKey string) (ente.Secrets, error) {
+	return m.sealer.unlock(l.Subject, apiKey, l.sealed, l.salt)
+}
+
 // Save implements Store.
 func (m *Memory) Save(_ context.Context, subject, email string, s ente.Secrets, apiKey string) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.links[subject] = &memLink{Link: Link{Subject: subject, Email: email, Secrets: s, Created: m.Now()}, keyHash: KeyHash(apiKey)}
-	return nil
-}
-
-// Relink implements Store.
-func (m *Memory) Relink(_ context.Context, subject, email string, s ente.Secrets) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if l := m.links[subject]; l != nil {
-		l.Email, l.Secrets, l.Broken = email, s, false
+	sealed, salt, err := m.sealer.lock(subject, apiKey, s)
+	if err != nil {
+		return err
 	}
-	return nil
-}
-
-// SetKey implements Store.
-func (m *Memory) SetKey(_ context.Context, subject, apiKey string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if l := m.links[subject]; l != nil {
-		l.keyHash = KeyHash(apiKey)
-	}
+	m.links[subject] = &memLink{Link: Link{Subject: subject, Email: email, Created: m.Now(), sealed: sealed, salt: salt}, keyHash: KeyHash(apiKey)}
 	return nil
 }
 
 // MarkBroken implements Store.
-func (m *Memory) MarkBroken(_ context.Context, subject string) error {
+func (m *Memory) MarkBroken(_ context.Context, subject string, keyHash []byte) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if l := m.links[subject]; l != nil {
+	if l := m.links[subject]; l != nil && bytes.Equal(l.keyHash, keyHash) {
 		l.Broken = true
 	}
 	return nil
@@ -101,4 +106,69 @@ func (m *Memory) Delete(_ context.Context, subject string) error {
 	defer m.mu.Unlock()
 	delete(m.links, subject)
 	return nil
+}
+
+// AddActivity implements Store.
+func (m *Memory) AddActivity(_ context.Context, by map[string]Activity) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for subject, a := range by {
+		if l := m.links[subject]; l != nil {
+			l.Activity = l.Activity.Add(a)
+		}
+	}
+	return nil
+}
+
+// Expire implements Store.
+func (m *Memory) Expire(_ context.Context, unusedSince, forgetBefore time.Time) ([]string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var out []string
+	for subject, l := range m.links {
+		last := l.Activity.LastUsed
+		if last.IsZero() {
+			last = l.Created
+		}
+		if last.Before(unusedSince) {
+			out = append(out, subject)
+			if l.keyHash != nil {
+				m.tombstones[string(l.keyHash)] = tombstone{subject: subject, at: m.Now()}
+			}
+			delete(m.links, subject)
+		}
+	}
+	for h, t := range m.tombstones {
+		if t.at.Before(forgetBefore) {
+			delete(m.tombstones, h)
+		}
+	}
+	return out, nil
+}
+
+// ExpiredKey implements Store.
+func (m *Memory) ExpiredKey(_ context.Context, apiKey string) (*time.Time, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if t, ok := m.tombstones[string(KeyHash(apiKey))]; ok {
+		return &t.at, nil
+	}
+	return nil, nil
+}
+
+// ExpiredFor implements Store.
+func (m *Memory) ExpiredFor(_ context.Context, subject string) (*time.Time, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.links[subject] != nil {
+		return nil, nil
+	}
+	var last *time.Time
+	for _, t := range m.tombstones {
+		if t.subject == subject && (last == nil || t.at.After(*last)) {
+			at := t.at
+			last = &at
+		}
+	}
+	return last, nil
 }

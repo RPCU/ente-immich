@@ -20,12 +20,14 @@ import (
 func ptr[T any](v T) *T { return &v }
 
 type fixture struct {
-	m     *fakemuseum.Museum
-	ana   *fakemuseum.Account
-	lib   *Library
-	reg   *Registry
-	clock time.Time
-	ids   map[string]int64
+	m   *fakemuseum.Museum
+	ana *fakemuseum.Account
+	lib *Library
+	reg *Registry
+	// secrets are the ones the library got (wiped on drop).
+	secrets ente.Secrets
+	clock   time.Time
+	ids     map[string]int64
 }
 
 func day(d int) time.Time { return time.Date(2024, 5, d, 12, 0, 0, 0, time.UTC) }
@@ -59,7 +61,8 @@ func setup(t *testing.T) *fixture {
 	}
 	f.reg = NewRegistry(c)
 	f.reg.now = func() time.Time { return f.clock }
-	f.lib = f.reg.Get("sub-ana", s)
+	f.secrets = s
+	f.lib = f.reg.Put("sub-ana", []byte("hash-1"), s)
 	if err := f.lib.Fresh(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -361,5 +364,81 @@ func TestBadMACsAreForgotten(t *testing.T) {
 	}
 	if file.SeekCost(entecrypto.PlainChunkSize) != 0 || file.SeekCost(int64(MaxMACFetches+5)*entecrypto.PlainChunkSize) <= MaxMACFetches {
 		t.Error("seek cost")
+	}
+}
+
+// The registry keeps a library while its key is used, and drops it (keys
+// wiped, nothing refreshed) after an hour without requests.
+func TestRegistryDropsIdleLibraries(t *testing.T) {
+	f := setup(t)
+	ctx := context.Background()
+	unlocks := 0
+	unlock := func() (ente.Secrets, error) {
+		unlocks++
+		return ente.Secrets{}, errors.New("not expected")
+	}
+	if l, err := f.reg.Get("sub-ana", []byte("hash-1"), unlock); err != nil || l != f.lib || unlocks != 0 {
+		t.Fatalf("cached library not reused: %v %d", err, unlocks)
+	}
+	f.clock = f.clock.Add(IdleTTL - time.Minute)
+	if f.reg.Sweep() != 0 || f.reg.Peek("sub-ana") == nil {
+		t.Fatal("dropped while in use")
+	}
+	_, _ = f.reg.Get("sub-ana", []byte("hash-1"), unlock) // a request: the hour starts again
+	f.clock = f.clock.Add(IdleTTL - time.Minute)
+	if f.reg.Sweep() != 0 {
+		t.Fatal("dropped although used")
+	}
+	calls := len(f.m.Calls())
+	f.clock = f.clock.Add(2 * time.Minute)
+	if f.reg.Sweep() != 1 || f.reg.Peek("sub-ana") != nil {
+		t.Fatal("not dropped after an idle hour")
+	}
+	if !bytes.Equal(f.secrets.MasterKey, make([]byte, len(f.secrets.MasterKey))) || !bytes.Equal(f.secrets.Token, make([]byte, len(f.secrets.Token))) {
+		t.Error("keys not wiped")
+	}
+	if len(f.lib.Search(Query{})) != 0 {
+		t.Error("the list stayed in memory")
+	}
+	if err := f.lib.Fresh(ctx); !errors.Is(err, ErrWiped) {
+		t.Errorf("a dropped library synced: %v", err)
+	}
+	// Nothing runs for a dropped library, however long.
+	f.clock = f.clock.Add(24 * time.Hour)
+	f.reg.Sweep()
+	if len(f.m.Calls()) != calls {
+		t.Errorf("museum called after the drop: %v", f.m.Calls()[calls:])
+	}
+	// The next request opens the secrets again; another key's hash too.
+	if _, err := f.reg.Get("sub-ana", []byte("hash-1"), unlock); err == nil || unlocks != 1 {
+		t.Errorf("not unlocked again: %v %d", err, unlocks)
+	}
+}
+
+func TestRegistryForgetAndNewKey(t *testing.T) {
+	f := setup(t)
+	s2 := ente.Secrets{UserID: f.secrets.UserID, Token: []byte("t2"), MasterKey: bytes.Repeat([]byte{3}, 32)}
+	l2, err := f.reg.Get("sub-ana", []byte("hash-2"), func() (ente.Secrets, error) { return s2, nil })
+	if err != nil || l2 == f.lib {
+		t.Fatal("a new key reused the old library")
+	}
+	if !bytes.Equal(f.secrets.MasterKey, make([]byte, 32)) {
+		t.Error("old library's keys not wiped")
+	}
+	f.reg.Forget("sub-ana")
+	if f.reg.Peek("sub-ana") != nil || !bytes.Equal(s2.MasterKey, make([]byte, 32)) {
+		t.Error("forget kept the library or its keys")
+	}
+}
+
+func TestRegistryForgetKeyKeepsANewerKey(t *testing.T) {
+	f := setup(t)
+	f.reg.ForgetKey("sub-ana", []byte("hash-old"))
+	if f.reg.Peek("sub-ana") == nil {
+		t.Error("an old key's failure dropped the current library")
+	}
+	f.reg.ForgetKey("sub-ana", []byte("hash-1"))
+	if f.reg.Peek("sub-ana") != nil {
+		t.Error("not dropped")
 	}
 }

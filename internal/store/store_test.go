@@ -2,41 +2,61 @@ package store
 
 import (
 	"bytes"
-	"context"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/RPCU/ente-immich/internal/ente"
 )
 
 var secrets = ente.Secrets{UserID: 7, Token: []byte("token"), MasterKey: bytes.Repeat([]byte{1}, 32), SecretKey: []byte("sk"), PublicKey: []byte("pk")}
 
-func TestSealerRoundTripBoundToTheSubject(t *testing.T) {
+// Only the seal key and the API key together open a person's secrets, and
+// only for that person.
+func TestLockNeedsBothKeys(t *testing.T) {
 	z, err := NewSealer(bytes.Repeat([]byte{9}, 32))
 	if err != nil {
 		t.Fatal(err)
 	}
-	blob, err := z.Seal("sub-ana", secrets)
+	key := NewKey()
+	sealed, salt, err := z.lock("sub-ana", key, secrets)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if bytes.Contains(blob, []byte("token")) {
-		t.Error("the blob holds the token in clear")
+	if bytes.Contains(sealed, []byte("token")) || bytes.Contains(sealed, secrets.MasterKey) {
+		t.Error("the blob holds a secret in clear")
 	}
-	got, err := z.Open("sub-ana", blob)
+	got, err := z.unlock("sub-ana", key, sealed, salt)
 	if err != nil || got.UserID != 7 || string(got.Token) != "token" || !bytes.Equal(got.MasterKey, secrets.MasterKey) {
 		t.Fatalf("%+v %v", got, err)
 	}
-	if _, err := z.Open("sub-bo", blob); err == nil {
-		t.Error("ana's blob opened as bo's")
+	// The seal key alone: the outer layer opens, the inner doesn't.
+	inner, err := open(z.key, "sub-ana", sealed)
+	if err != nil {
+		t.Fatal(err)
 	}
-	other, _ := NewSealer(bytes.Repeat([]byte{8}, 32))
-	if _, err := other.Open("sub-ana", blob); err == nil {
-		t.Error("opened with another seal key")
+	if bytes.Contains(inner, []byte("token")) || bytes.Contains(inner, secrets.MasterKey) {
+		t.Error("the seal key alone reveals a secret")
 	}
-	again, _ := z.Seal("sub-ana", secrets)
-	if bytes.Equal(blob, again) {
-		t.Error("the nonce is not random")
+	for name, try := range map[string]func() error{
+		"wrong key":     func() error { _, err := z.unlock("sub-ana", NewKey(), sealed, salt); return err },
+		"other subject": func() error { _, err := z.unlock("sub-bo", key, sealed, salt); return err },
+		"other salt":    func() error { _, err := z.unlock("sub-ana", key, sealed, bytes.Repeat([]byte{1}, 32)); return err },
+		"no salt":       func() error { _, err := z.unlock("sub-ana", key, sealed, nil); return err },
+		"not a key":     func() error { _, err := z.unlock("sub-ana", "hunter2", sealed, salt); return err },
+		"other seal key": func() error {
+			o, _ := NewSealer(bytes.Repeat([]byte{8}, 32))
+			_, err := o.unlock("sub-ana", key, sealed, salt)
+			return err
+		},
+	} {
+		if err := try(); err == nil {
+			t.Errorf("%s: opened", name)
+		}
+	}
+	again, salt2, _ := z.lock("sub-ana", key, secrets)
+	if bytes.Equal(sealed, again) || bytes.Equal(salt, salt2) {
+		t.Error("nonce or salt not random")
 	}
 	if _, err := NewSealer([]byte("short")); err == nil {
 		t.Error("accepted a short seal key")
@@ -58,21 +78,11 @@ func TestKeys(t *testing.T) {
 	}
 }
 
-func TestMemoryStoreKeys(t *testing.T) {
-	ctx := context.Background()
-	m := NewMemory()
-	k1 := NewKey()
-	_ = m.Save(ctx, "sub-ana", "ana@example.com", secrets, k1)
-	if l, _ := m.ByKey(ctx, k1); l == nil || l.Subject != "sub-ana" || !l.HasKey {
-		t.Fatalf("%+v", l)
-	}
-	k2 := NewKey()
-	_ = m.SetKey(ctx, "sub-ana", k2)
-	if l, _ := m.ByKey(ctx, k1); l != nil {
-		t.Error("the old key still works")
-	}
-	_ = m.Delete(ctx, "sub-ana")
-	if l, _ := m.ByKey(ctx, k2); l != nil {
-		t.Error("a deleted link's key still works")
+func TestActivityAdd(t *testing.T) {
+	t1, t2 := time.Unix(100, 0), time.Unix(200, 0)
+	a := Activity{LastUsed: t2, Via: "internet", App: "TREK", Reads: 1}
+	a = a.Add(Activity{LastUsed: t1, Via: "inside RPCU", App: "Dawarich", Reads: 2, Trashed: 1})
+	if a.App != "TREK" || a.Reads != 3 || a.Trashed != 1 || !a.LastUsed.Equal(t2) {
+		t.Errorf("%+v", a)
 	}
 }

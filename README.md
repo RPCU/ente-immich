@@ -31,9 +31,14 @@ Dawarich or TREK: the bridge looks like an Immich server to them.
    - TREK: Settings → Photo providers → Immich, `https://photos-api.rpcu.io/immich`.
    - Other Immich apps: the address as server URL, the key as API key.
 
-The page then shows the connection (since when, photos, last read), says in
-plain words what the key allows (see, change, never delete for good) with
-**New key** (the old key stops working at once) and **Disconnect**.
+The page then shows the key's use: "Last used 5 min ago, by Dawarich, inside
+RPCU" (or "never used yet"), and the reads, uploads, changes and moves to
+trash since the key was made. It says in plain words what the key allows
+(see, change, never delete for good) and that it switches itself off after
+90 days without use, with **New key** and **Disconnect**. **New key** asks
+for the master password again (and the code, with two factors): RPCU can't
+unlock your keys without your key or your password. Connecting again after
+a password change, or after the key was switched off, also gives a new key.
 
 ## Endpoints
 
@@ -98,13 +103,33 @@ one later), JPEG/PNG/GIF/WebP a real one (720 px, like Ente's).
   museum's `/trash/delete` or `/trash/empty`, and deletes albums only with
   `keepFiles=true` after moving the owner's photos to another of their
   collections. Tests check no permanent delete is ever sent. The stored
-  session token is still a full Ente session: whoever holds it (and your
-  keys) could delete your data with another client. That is why it is
-  sealed, and why Disconnect logs it out on museum.
+  session token is still a full Ente session: whoever could unlock it could
+  delete your data with another client. That is why only your API key
+  unlocks it, and why Disconnect logs it out on museum when it can.
 - **Writes stay in the caller's library**: an id they can't see answers 404
   (nothing reaches museum); a photo or album they see but don't own answers
   403 (museum's own rules apply too: only owners edit photos and albums,
   collaborators add their own photos).
+- **Only your API key unlocks your Ente keys.** The session token and keys
+  are locked twice, each layer XChaCha20-Poly1305 with a random nonce and
+  your subject as associated data:
+  - inside, with a key derived from your API key: HKDF-SHA256 over the
+    key's 32 random bytes, a random 32-byte salt of the row, info
+    `ente-immich secrets v2`;
+  - outside, with `ENTE_IMMICH_SEAL_KEY`.
+
+  The key itself is never stored, only its SHA-256 for the lookup. A
+  plain hash is enough for 256 random bits (no brute force), and it tells
+  nothing about the HKDF key: SHA-256 of the whole key string and salted
+  HKDF with its own info are unrelated functions of a secret nobody can
+  guess. So the server can't open anyone's keys at rest, and no background
+  job needs them: an app's request opens them, the library lives in memory
+  while the key is used, and both are dropped an hour after the last
+  request, on New key and on Disconnect (key bytes zeroed: best effort,
+  since Go can copy memory it manages, e.g. decryption buffers or a
+  growing slice, and never promises to clear those copies). The 5-minute
+  refresh happens only on a request. A row from before this scheme (no
+  salt) asks to connect again.
 - **Uploads**: at most 4 GiB each (413 above), 2 at once per key and 4 in
   all; read as they arrive (the read deadline moves on with each read, so a
   stalled upload is dropped after a minute, and one averaging under 32 KiB/s
@@ -117,10 +142,12 @@ one later), JPEG/PNG/GIF/WebP a real one (720 px, like Ente's).
   only ever matched against photos the bridge shows, never hidden ones. Uploads go only to museum's presigned addresses on
   `ENTE_IMMICH_STORAGE_HOSTS`, with the Content-MD5 they were signed for.
 - **Stored** (own Postgres database `ente_immich`): your RPCU subject and
-  email, your Ente session token and keys sealed with XChaCha20-Poly1305
-  (`ENTE_IMMICH_SEAL_KEY`, random nonce, your subject as associated data so
-  one person's blob can't be used as another's), and the SHA-256 of your API
-  key. At each start the bridge revokes `CONNECT`/`TEMPORARY` on its database
+  email, your locked Ente session token and keys (above), the salt, the
+  SHA-256 of your API key, when it was made and its activity (last use,
+  where from, the app's name, four counters). Switched-off keys leave a
+  tombstone (subject, key hash, date) for 180 days, only to explain the
+  401. Tables `links` and `tombstones` are created, and new columns added,
+  at start (`ADD COLUMN IF NOT EXISTS`). At each start the bridge revokes `CONNECT`/`TEMPORARY` on its database
   and everything on schema `public` from `PUBLIC`, so other roles of the
   cluster can't get in. The DSN is handed to pgx as it is: use
   `sslmode=verify-full&sslrootcert=…` (nothing strips or overrides them).
@@ -132,7 +159,19 @@ one later), JPEG/PNG/GIF/WebP a real one (720 px, like Ente's).
   derivation, and one login derives at a time (others wait up to 20 s, then
   get "busy, try again"). museum's SRP value B is checked (B mod N ≠ 0).
 - **API keys**: `rpcu_imm_` + 32 random bytes (the prefix lets secret scanners
-  spot a leaked one), shown once, one per person. Sent as `x-api-key`, or
+  spot a leaked one), shown once, one per person. A key unused for 90 days
+  switches itself off: a daily sweep in the bridge deletes its row (the
+  locked keys go with it); apps then get 401 "This key was switched off
+  after 90 days without use: reconnect at `<PUBLIC_URL><BASE_PATH>`", and the
+  page shows when, above Connect.
+- **Activity**: counted in memory per key and written to Postgres once a
+  minute and at shutdown (never a write per request); only successful
+  requests count. "inside RPCU" means the request had no `X-Forwarded-For`,
+  "internet" that it had one (the gateway adds it to every outside
+  request). Display only: a client can add the header to look like
+  "internet", never remove the gateway's to look like "inside RPCU". The
+  app is the User-Agent's product name (before the first `/` or space),
+  printable ASCII, at most 60 characters, HTML-escaped on the page. Sent as `x-api-key`, or
   `?key=`/`?apiKey=` for photo frames that only take a URL (request logs never
   contain query strings).
 - **Exposure**: the API is public at `https://photos-api.rpcu.io/immich` (its
@@ -176,16 +215,33 @@ one later), JPEG/PNG/GIF/WebP a real one (720 px, like Ente's).
   no framing, `no-store`. Its cookies (`__Host-ente-immich`,
   `__Host-ente-immich-login`) don't collide with ente-code's
   (`__Secure-ente-code-login`, `Path=/callback`) on the shared host.
-- **Revoking**: *New key* stops the old key at once. *Disconnect* deletes the
-  sealed secrets and the key and logs the bridge's Ente session out on museum,
-  so the token dies too. Ending the session in Ente (or changing the
-  password) also stops the bridge: apps then get 401 "connect again".
-- **Residual risks**: someone with the bridge's memory, or its database *and*
-  seal key, holds connected people's Ente sessions (read and write). A
-  leaked API key reads and changes that person's library (everything it
-  deletes stays restorable in the trash) until it is replaced. Photos are
-  decrypted in the bridge to serve them (Ente's end-to-end encryption does
-  not cover what the apps receive). Rate limits live in memory: run one
+- **Revoking**: *New key* (password again) replaces the row: the old key
+  stops at once and opens nothing. *Disconnect* needs no secret: it deletes
+  the row (locked keys, key hash, activity) and drops the library from
+  memory. If an app used the key in the last hour, the bridge also logs its
+  Ente session out on museum; otherwise nobody can open that session's
+  token anymore, and it stays listed in RPCU Photos (Settings → Active
+  sessions) until ended there, as the page says. Ending the session in Ente
+  (or changing the password) also stops the bridge: apps then get 401
+  "connect again".
+- **What a leak gives an attacker**:
+  - *The database alone* (a dump, a backup, another role): emails,
+    subjects, key hashes, activity. No Ente token or key: the outer layer
+    needs the seal key, the inner one the API key.
+  - *The database and the seal key* (the bridge's Kubernetes secret): the
+    same. The outer layer opens; the inner one still needs each person's
+    API key, which is stored nowhere.
+  - *The bridge's memory* (a dump of the running pod, root on its node):
+    the Ente sessions and keys of people whose apps used their key in the
+    last hour, and the photo list and photos being served. That is the
+    remaining exposure. Others' keys are still locked.
+  - *One API key*: that person's library through the API (read, upload,
+    edit, move to trash; what it trashes stays restorable for 30 days)
+    until New key, Disconnect or 90 days unused. Alone it opens nothing
+    (the locked row is in the database). With the database and the seal
+    key too, it opens that one person's Ente session.
+  - Photos are decrypted in the bridge to serve them (Ente's end-to-end
+    encryption doesn't cover what the apps receive). Rate limits live in memory: run one
   replica. Logs hold the Zitadel `sub`, routes and statuses, never keys,
   tokens, emails, file names or coordinates.
 
@@ -202,16 +258,17 @@ one later), JPEG/PNG/GIF/WebP a real one (720 px, like Ente's).
 | `ENTE_IMMICH_TRUSTED_PROXIES` | empty | CIDR ranges of the gateway, whose `X-Forwarded-For` is believed; empty: ignored |
 | `ENTE_IMMICH_OIDC_ISSUER` | RPCU's Zitadel | |
 | `ENTE_IMMICH_OIDC_CLIENT_ID`, `_SECRET` | required | redirect URI `<PUBLIC_URL><BASE_PATH>/callback` (`https://photos-code.rpcu.io/apps/callback`) |
-| `ENTE_IMMICH_DATABASE_URL` | required | e.g. `postgresql://ente_immich:…@ente-postgres-rw:5432/ente_immich?sslmode=verify-full&sslrootcert=/etc/ente-postgres-ca/ca.crt`; table `links` is created at start |
-| `ENTE_IMMICH_SEAL_KEY` | required | base64 of 32 random bytes (`openssl rand -base64 32`); changing it means everyone connects again |
+| `ENTE_IMMICH_DATABASE_URL` | required | e.g. `postgresql://ente_immich:…@ente-postgres-rw:5432/ente_immich?sslmode=verify-full&sslrootcert=/etc/ente-postgres-ca/ca.crt`; tables `links` and `tombstones` are created (columns added) at start |
+| `ENTE_IMMICH_SEAL_KEY` | required | base64 of 32 random bytes (`openssl rand -base64 32`), the outer lock; changing it means everyone connects again |
 | `ENTE_IMMICH_ENTE_API` | `http://ente-museum.ente.svc:8080` | museum |
 | `ENTE_IMMICH_IMMICH_URL` | `http://ente-immich.ente.svc:8081` | the inside address shown to people |
 | `ENTE_IMMICH_STORAGE_HOSTS` | `photos-s3.rpcu.io` | comma-separated hosts museum's signed addresses may point to |
 
 Memory: Ente's key derivation can use up to 1 GiB for accounts with
 "sensitive" parameters; logins run one at a time. The photo list of each
-connected person is kept in memory (about a kilobyte per photo) and refreshed
-after 5 minutes, and right after each write. A thumbnail being made can
+person whose apps used their key in the last hour is kept in memory (about
+a kilobyte per photo), refreshed on a request when older than 5 minutes,
+and right after each write. A thumbnail being made can
 take up to 200 MB (one at a time). The database needs no
 backup: people can connect again.
 

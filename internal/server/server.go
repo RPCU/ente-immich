@@ -22,6 +22,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/RPCU/ente-immich/internal/activity"
 	"github.com/RPCU/ente-immich/internal/auth"
 	"github.com/RPCU/ente-immich/internal/config"
 	"github.com/RPCU/ente-immich/internal/ente"
@@ -63,6 +64,7 @@ type Server struct {
 	linker Linker
 	store  store.Store
 	libs   *library.Registry
+	act    *activity.Tracker
 	tmpl   *template.Template
 	aead   cipher.AEAD
 	now    func() time.Time
@@ -82,13 +84,19 @@ type pending struct {
 
 // New makes the page. Sessions are sealed with a random in-memory key: a
 // restart only asks people to sign in again.
-func New(cfg config.Config, log *slog.Logger, a Authenticator, l Linker, s store.Store, libs *library.Registry) (*Server, error) {
-	tmpl, err := template.New("").Funcs(template.FuncMap{"date": func(t time.Time) string {
-		if t.IsZero() {
-			return ""
-		}
-		return t.UTC().Format("2 January 2006, 15:04 UTC")
-	}}).ParseFS(web.FS, "templates/*.html")
+func New(cfg config.Config, log *slog.Logger, a Authenticator, l Linker, s store.Store, libs *library.Registry, act *activity.Tracker) (*Server, error) {
+	if act == nil {
+		act = activity.New(nil)
+	}
+	tmpl, err := template.New("").Funcs(template.FuncMap{
+		"date": func(t time.Time) string {
+			if t.IsZero() {
+				return ""
+			}
+			return t.UTC().Format("2 January 2006, 15:04 UTC")
+		},
+		"day": func(t time.Time) string { return t.UTC().Format("2 January 2006") },
+	}).ParseFS(web.FS, "templates/*.html")
 	if err != nil {
 		return nil, err
 	}
@@ -105,7 +113,7 @@ func New(cfg config.Config, log *slog.Logger, a Authenticator, l Linker, s store
 		return nil, err
 	}
 	return &Server{
-		cfg: cfg, log: log, auth: a, linker: l, store: s, libs: libs, tmpl: tmpl, aead: aead, now: time.Now,
+		cfg: cfg, log: log, auth: a, linker: l, store: s, libs: libs, act: act, tmpl: tmpl, aead: aead, now: time.Now,
 		argon: make(chan struct{}, 1), attempts: map[string][]time.Time{}, pending: map[string]pending{},
 	}, nil
 }
@@ -231,6 +239,14 @@ type page struct {
 	InternalURL string
 	// Base is the page's path (links, forms, files).
 	Base string
+	// Rekey asks for the password again to make a new key.
+	Rekey bool
+	// Expired is when the person's last key was switched off (zero: never).
+	Expired time.Time
+	// Activity is the key's use since it was made; LastUsed says it in
+	// words ("5 min ago").
+	Activity store.Activity
+	LastUsed string
 }
 
 func (s *Server) render(w http.ResponseWriter, status int, p page) {
@@ -269,10 +285,18 @@ func (s *Server) show(w http.ResponseWriter, r *http.Request, sess session, extr
 	p.Email, p.CSRF, p.PublicURL, p.InternalURL = sess.Email, sess.CSRF, s.cfg.APIPublicURL, s.cfg.ImmichURL
 	if link != nil {
 		p.Linked, p.Broken, p.HasKey, p.Since = true, link.Broken, link.HasKey, link.Created
+		p.Activity = link.Activity.Add(s.act.Pending(sess.Subject))
+		if !p.Activity.LastUsed.IsZero() {
+			p.LastUsed = activity.Ago(p.Activity.LastUsed, s.now())
+		}
+		// Known only while an app used the key in the last hour: the page
+		// itself can't open the library.
 		if lib := s.libs.Peek(sess.Subject); lib != nil {
 			st := lib.Stats()
 			p.Synced, p.Photos, p.LastSync = !st.LastSync.IsZero(), st.Photos, st.LastSync
 		}
+	} else if at, err := s.store.ExpiredFor(ctx, sess.Subject); err == nil && at != nil {
+		p.Expired = *at
 	}
 	p.NeedCode = s.hasPending(sess.Subject)
 	status := http.StatusOK
@@ -467,12 +491,10 @@ func (s *Server) finish(ctx context.Context, w http.ResponseWriter, r *http.Requ
 		return
 	}
 	old, err := s.store.Get(ctx, sess.Subject)
-	// Reconnecting keeps the key the apps already have.
-	var key string
-	if err == nil && old != nil && old.HasKey {
-		err = s.store.Relink(ctx, sess.Subject, sess.Email, secrets)
-	} else if err == nil {
-		key = store.NewKey()
+	// Every connection makes a new key: the secrets are locked with it, and
+	// nothing else can open them, so an old key can't be kept.
+	key := store.NewKey()
+	if err == nil {
 		err = s.store.Save(ctx, sess.Subject, sess.Email, secrets, key)
 	}
 	if err != nil {
@@ -481,12 +503,15 @@ func (s *Server) finish(ctx context.Context, w http.ResponseWriter, r *http.Requ
 		s.show(w, r, sess, page{Problem: "The connection could not be saved. Try again in a minute."})
 		return
 	}
-	s.libs.Forget(sess.Subject)
-	if old != nil {
-		s.logout(ctx, sess.Subject, old.Secrets)
+	s.act.Forget(sess.Subject)
+	// The old session can be ended only if its keys are in memory (an app
+	// used the old key in the last hour); otherwise its token is locked
+	// with a key that no longer exists.
+	if old := s.libs.Peek(sess.Subject); old != nil {
+		s.logout(ctx, sess.Subject, old.Secrets())
 	}
 	// Start reading the library now, so the first app request is quick.
-	lib := s.libs.Get(sess.Subject, secrets)
+	lib := s.libs.Put(sess.Subject, store.KeyHash(key), secrets)
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 		defer cancel()
@@ -496,28 +521,16 @@ func (s *Server) finish(ctx context.Context, w http.ResponseWriter, r *http.Requ
 	}()
 	s.log.Info("linked", "sub", sess.Subject)
 	notice := "Your Ente account is connected."
-	if key == "" {
-		notice = "Your Ente account is connected again: your apps keep working with their key."
+	if old != nil {
+		notice = "Connected again with a new key: put it in your apps (the old one stopped working)."
 	}
 	s.show(w, r, sess, page{APIKey: key, Notice: notice})
 }
 
+// newKey asks for the master password again: a new key means locking the
+// Ente secrets again, and only the password (or the old key) can open them.
 func (s *Server) newKey(w http.ResponseWriter, r *http.Request, sess session) {
-	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
-	defer cancel()
-	link, err := s.store.Get(ctx, sess.Subject)
-	if err != nil || link == nil {
-		s.show(w, r, sess, page{Problem: "Connect your Ente account first."})
-		return
-	}
-	key := store.NewKey()
-	if err := s.store.SetKey(ctx, sess.Subject, key); err != nil {
-		s.log.Warn("new key", "error", ente.SafeError(err))
-		s.show(w, r, sess, page{Problem: "A new key could not be saved. Try again in a minute."})
-		return
-	}
-	s.log.Info("new api key", "sub", sess.Subject)
-	s.show(w, r, sess, page{APIKey: key, Notice: "New API key made: the old one stopped working. Put the new one in your apps."})
+	s.show(w, r, sess, page{Rekey: true})
 }
 
 func (s *Server) unlink(w http.ResponseWriter, r *http.Request, sess session) {
@@ -532,13 +545,17 @@ func (s *Server) unlink(w http.ResponseWriter, r *http.Request, sess session) {
 		s.show(w, r, sess, page{Problem: "The connection could not be removed. Try again in a minute."})
 		return
 	}
-	s.libs.Forget(sess.Subject)
 	s.setPending(sess.Subject, nil)
-	if link != nil {
-		s.logout(ctx, sess.Subject, link.Secrets)
+	s.act.Forget(sess.Subject)
+	notice := "Disconnected: the bridge forgot your locked keys and your API key. " +
+		"Its Ente session can't be unlocked by anyone anymore; you can also end it in RPCU Photos (Settings → Active sessions)."
+	if lib := s.libs.Peek(sess.Subject); lib != nil && link != nil {
+		s.logout(ctx, sess.Subject, lib.Secrets())
+		notice = "Disconnected: the bridge ended its Ente session and forgot your keys and your API key."
 	}
+	s.libs.Forget(sess.Subject)
 	s.log.Info("unlinked", "sub", sess.Subject)
-	s.show(w, r, sess, page{Notice: "Disconnected: the bridge ended its Ente session and forgot your keys and API key."})
+	s.show(w, r, sess, page{Notice: notice})
 }
 
 // logout ends a link's Ente session; a failure only leaves a session that

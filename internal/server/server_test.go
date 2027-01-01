@@ -12,7 +12,9 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/RPCU/ente-immich/internal/activity"
 	"github.com/RPCU/ente-immich/internal/auth"
 	"github.com/RPCU/ente-immich/internal/config"
 	"github.com/RPCU/ente-immich/internal/fakemuseum"
@@ -40,6 +42,9 @@ type fixture struct {
 	ana    *fakemuseum.Account
 	auth   *fakeAuth
 	store  *store.Memory
+	libs   *library.Registry
+	act    *activity.Tracker
+	clock  time.Time
 	h      http.Handler
 	logs   *bytes.Buffer
 	cookie string
@@ -59,10 +64,15 @@ func setup(t *testing.T) *fixture {
 		ImmichURL:    "http://ente-immich.ente.svc:8081",
 	}
 	c := m.Client()
-	s, err := New(cfg, slog.New(slog.NewTextHandler(f.logs, nil)), f.auth, c, f.store, library.NewRegistry(c))
+	f.clock = time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
+	f.store.Now = func() time.Time { return f.clock }
+	f.libs = library.NewRegistry(c)
+	f.act = activity.New(func() time.Time { return f.clock })
+	s, err := New(cfg, slog.New(slog.NewTextHandler(f.logs, nil)), f.auth, c, f.store, f.libs, f.act)
 	if err != nil {
 		t.Fatal(err)
 	}
+	s.now = func() time.Time { return f.clock }
 	f.h = s.Handler()
 	return f
 }
@@ -180,7 +190,7 @@ func TestConnectFlow(t *testing.T) {
 	}
 	key := f.connect(t)
 	_, page = f.do(t, "GET", "", nil)
-	for _, want := range []string{"https://photos-api.example/immich", "http://ente-immich.ente.svc:8081", "Connected since", "Disconnect", "New key", "TREK", "Dawarich"} {
+	for _, want := range []string{"https://photos-api.example/immich", "http://ente-immich.ente.svc:8081", "Key made", "never used yet", "switches itself off after 90 days without use", "Disconnect", "New key", "TREK", "Dawarich"} {
 		if !strings.Contains(page, want) {
 			t.Errorf("linked page lacks %q", want)
 		}
@@ -224,14 +234,49 @@ func TestConnectAttemptsAreLimited(t *testing.T) {
 	}
 }
 
-func TestNewKeyRevokesTheOldOne(t *testing.T) {
+// A new key needs the master password again: the server can't open the
+// secrets without it (or the old key).
+func TestNewKeyNeedsThePassword(t *testing.T) {
 	f := setup(t)
 	f.signIn(t)
 	old := f.connect(t)
 	_, page := f.post(t, "/key")
+	if keyPattern.FindString(page) != "" || !strings.Contains(page, `name="password"`) ||
+		!strings.Contains(page, "RPCU can't unlock your keys without your key or your password") {
+		t.Fatalf("new key form: %s", page)
+	}
+	if !f.keyWorks(t, old) {
+		t.Error("asking for a new key switched the old one off")
+	}
+	if _, page := f.post(t, "/link", "password", "nope"); keyPattern.FindString(page) != "" || !f.keyWorks(t, old) {
+		t.Errorf("wrong password: %s", page)
+	}
+	_, page = f.post(t, "/link", "password", "pw")
 	key := keyPattern.FindString(page)
 	if key == "" || key == old || !f.keyWorks(t, key) || f.keyWorks(t, old) {
 		t.Errorf("new %q old %q", key, old)
+	}
+	if l, _ := f.store.ByKey(context.Background(), key); l == nil {
+		t.Fatal("no link")
+	} else if _, err := f.store.Unlock(l, old); err == nil {
+		t.Error("the old key opens the new secrets")
+	}
+}
+
+func TestNewKeyWithTOTP(t *testing.T) {
+	f := setup(t)
+	f.ana.TOTP = "654321"
+	f.signIn(t)
+	f.post(t, "/link", "password", "pw")
+	_, page := f.post(t, "/link/code", "code", "654321")
+	old := keyPattern.FindString(page)
+	f.post(t, "/key")
+	if _, page := f.post(t, "/link", "password", "pw"); !strings.Contains(page, `name="code"`) {
+		t.Fatalf("no code step: %s", page)
+	}
+	_, page = f.post(t, "/link/code", "code", "654321")
+	if key := keyPattern.FindString(page); key == "" || key == old || f.keyWorks(t, old) {
+		t.Errorf("new %q", key)
 	}
 }
 
@@ -239,33 +284,109 @@ func TestDisconnectForgetsAndLogsOut(t *testing.T) {
 	f := setup(t)
 	f.signIn(t)
 	key := f.connect(t)
+	if f.libs.Peek("sub-ana") == nil {
+		t.Fatal("library not kept after connecting")
+	}
 	_, page := f.post(t, "/unlink")
-	if !strings.Contains(page, "Disconnected") {
+	if !strings.Contains(page, "Disconnected") || !strings.Contains(page, "ended its Ente session") {
 		t.Fatal(page)
 	}
 	if l, _ := f.store.Get(context.Background(), "sub-ana"); l != nil || f.keyWorks(t, key) {
 		t.Error("link or key kept")
+	}
+	if f.libs.Peek("sub-ana") != nil {
+		t.Error("library kept in memory")
 	}
 	if f.m.LoggedOut() != 1 || f.m.Token(f.ana) != nil {
 		t.Errorf("Ente session not ended: %d", f.m.LoggedOut())
 	}
 }
 
-func TestReconnectKeepsTheKey(t *testing.T) {
+// Disconnect works without the secrets: the row goes; the Ente session
+// can't be ended (nobody can open its token), and the page says where to
+// end it.
+func TestDisconnectWithoutSecrets(t *testing.T) {
 	f := setup(t)
 	f.signIn(t)
 	key := f.connect(t)
-	_ = f.store.MarkBroken(context.Background(), "sub-ana")
+	f.libs.Forget("sub-ana") // an hour without requests
+	_, page := f.post(t, "/unlink")
+	if !strings.Contains(page, "Disconnected") || !strings.Contains(page, "Active sessions") {
+		t.Fatal(page)
+	}
+	if l, _ := f.store.Get(context.Background(), "sub-ana"); l != nil || f.keyWorks(t, key) {
+		t.Error("link or key kept")
+	}
+	if f.m.LoggedOut() != 0 {
+		t.Error("logged out without the secrets?")
+	}
+}
+
+// After Ente refused the token, connecting again gives a new key.
+func TestReconnectGivesANewKey(t *testing.T) {
+	f := setup(t)
+	f.signIn(t)
+	old := f.connect(t)
+	_ = f.store.MarkBroken(context.Background(), "sub-ana", store.KeyHash(old))
 	_, page := f.do(t, "GET", "", nil)
-	if !strings.Contains(page, "Connect again") || !strings.Contains(page, `name="password"`) {
+	if !strings.Contains(page, "Connect again") || !strings.Contains(page, "new key") || !strings.Contains(page, `name="password"`) {
 		t.Fatalf("broken page: %s", page)
 	}
 	_, page = f.post(t, "/link", "password", "pw")
-	if keyPattern.FindString(page) != "" || !strings.Contains(page, "keep working") || !f.keyWorks(t, key) {
+	key := keyPattern.FindString(page)
+	if key == "" || key == old || !f.keyWorks(t, key) || f.keyWorks(t, old) || !strings.Contains(page, "old one stopped working") {
 		t.Errorf("reconnect: %s", page)
 	}
 	if l, _ := f.store.Get(context.Background(), "sub-ana"); l.Broken {
 		t.Error("still broken")
+	}
+}
+
+// The page says when, how and by what the key was last used, with the
+// counts (stored plus not yet written), the app's name escaped.
+func TestActivityOnThePage(t *testing.T) {
+	f := setup(t)
+	f.signIn(t)
+	f.connect(t)
+	_ = f.store.AddActivity(
+		context.Background(),
+		map[string]store.Activity{"sub-ana": {LastUsed: f.clock, Via: activity.Inside, App: "Dawarich", Reads: 10, Uploads: 2}},
+	)
+	f.clock = f.clock.Add(time.Minute)
+	f.act.Record("sub-ana", activity.Trash, activity.Internet, "<b>Evil</b>/1")
+	f.act.Record("sub-ana", activity.Edit, activity.Internet, "<b>Evil</b>/1")
+	f.clock = f.clock.Add(5 * time.Minute)
+	_, page := f.do(t, "GET", "", nil)
+	for _, want := range []string{
+		"Last used</dt><dd>5 min ago, by &lt;b&gt;Evil&lt;, internet",
+		"10 reads, 2 uploads, 1 changes, 1 moves to trash",
+	} {
+		if !strings.Contains(page, want) {
+			t.Errorf("page lacks %q", want)
+		}
+	}
+	if strings.Contains(page, "<b>Evil") {
+		t.Error("app name not escaped")
+	}
+}
+
+// A key switched off after 90 days: the page says so above Connect.
+func TestExpiredKeyNote(t *testing.T) {
+	f := setup(t)
+	f.signIn(t)
+	f.connect(t)
+	f.clock = f.clock.Add(91 * 24 * time.Hour)
+	if _, err := f.act.Expire(context.Background(), f.store); err != nil {
+		t.Fatal(err)
+	}
+	f.signIn(t) // the session ended long ago
+	_, page := f.do(t, "GET", "", nil)
+	if !strings.Contains(page, "Your key was switched off on 31 May 2026 after 90 days without use") || !strings.Contains(page, `name="password"`) {
+		t.Fatalf("expired page: %s", page)
+	}
+	f.connect(t)
+	if _, page := f.do(t, "GET", "", nil); strings.Contains(page, "switched off on") {
+		t.Error("note shown after connecting again")
 	}
 }
 
