@@ -32,14 +32,26 @@
             <input type="password" name="password" autocomplete="current-password" required autofocus>
           </label>
           <p class="dim small">Used once, never stored: it unlocks your keys, which the bridge then locks with your new API key. It is always your RPCU account's email: nobody can connect someone else's account.</p>
+          <fieldset class="perms">
+            <legend>What the key may do</legend>
+            <p class="small"><b>See</b> your photos and albums: always.</p>
+            {{- template "permboxes" (boxes .Choose allperms)}}
+            <p class="presets" hidden><button class="btn" type="button" data-preset="none">See only</button> <button class="btn" type="button" data-preset="all">See and change everything</button></p>
+            <p class="dim small">Dawarich only reads: <b>See</b> is enough. TREK: <b>See</b>, plus <b>Upload</b> if you use its photo upload. Give a key only what its app needs: you can take a permission away later without your password.</p>
+          </fieldset>
           <div class="actions"><button class="btn primary" type="submit">{{if .Rekey}}Make a new key{{else}}Connect{{end}}</button></div>
         </form>
 {{- end}}
+{{- define "permboxes"}}
+            <label class="check"><input type="checkbox" name="perm" value="upload"{{if has .Checked "upload"}} checked{{end}}{{if not (has .Allowed "upload")}} disabled{{end}}> <b>Upload</b> photos</label>
+            <label class="check"><input type="checkbox" name="perm" value="change"{{if has .Checked "change"}} checked{{end}}{{if not (has .Allowed "change")}} disabled{{end}}> <b>Change</b>: favourite, archive, fix a photo's date, place or description, make and edit albums</label>
+            <label class="check"><input type="checkbox" name="perm" value="trash"{{if has .Checked "trash"}} checked{{end}}{{if not (has .Allowed "trash")}} disabled{{end}}> <b>Move to trash</b> (restorable in RPCU Photos for 30 days)</label>
+{{- end}}
 {{- define "powers"}}
-        <h2>What the API key allows</h2>
+        <h2>What an API key can be allowed</h2>
         <ul class="apps">
-          <li><b>See</b> your photos and albums, and the albums others share with you.</li>
-          <li><b>Change</b> them: upload photos, favourite, archive, make and edit albums, fix a photo's date, place or description, and move photos to the trash.</li>
+          <li><b>See</b> your photos and albums, and the albums others share with you (every key).</li>
+          <li>If you allow it: <b>upload</b> photos; <b>change</b> them (favourite, archive, fix a date, place or description, make and edit albums); <b>move</b> them to the trash.</li>
           <li><b>Never delete for good</b>: anything an app deletes goes to your Ente trash, where you can restore it for 30 days.</li>
         </ul>
         <p class="dim small">Give the key only to apps you trust. <b>New key</b> stops the old one at once; <b>Disconnect</b> stops every app and makes the bridge forget your keys.</p>
@@ -94,6 +106,14 @@
           {{- end}}
         </dl>
         <p class="dim small">The key switches itself off after 90 days without use.</p>
+        <h2>This key may</h2>
+        <form method="post" action="{{.Base}}/perms" class="perms">
+          <input type="hidden" name="csrf" value="{{.CSRF}}">
+          <p class="small"><b>See</b> your photos and albums: always.</p>
+          {{- template "permboxes" (boxes .Perms .Perms)}}
+          <div class="actions"><button class="btn" type="submit">Save</button></div>
+          <p class="dim small">Unticking applies at once. Adding a permission needs a new key: RPCU can't re-lock your keys without your password.</p>
+        </form>
         {{- end}}
         <h2>In your apps</h2>
         <p class="dim small">Each app asks for an <b>Immich server address</b> and an <b>API key</b>. Pick the address for where the app runs:</p>

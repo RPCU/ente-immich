@@ -15,7 +15,7 @@ func storeContract(t *testing.T, s Store) {
 	t.Helper()
 	ctx := context.Background()
 	k1 := NewKey()
-	if err := s.Save(ctx, "sub-ana", "ana@example.com", secrets, k1); err != nil {
+	if err := s.Save(ctx, "sub-ana", "ana@example.com", secrets, k1, nil); err != nil {
 		t.Fatal(err)
 	}
 	l, err := s.Get(ctx, "sub-ana")
@@ -43,7 +43,7 @@ func storeContract(t *testing.T, s Store) {
 
 	// Another person's key never finds Ana, nor opens her secrets.
 	kb := NewKey()
-	_ = s.Save(ctx, "sub-bob", "bob@example.com", secrets, kb)
+	_ = s.Save(ctx, "sub-bob", "bob@example.com", secrets, kb, nil)
 	if l, _ := s.ByKey(ctx, kb); l == nil || l.Subject != "sub-bob" {
 		t.Fatalf("bob: %+v", l)
 	}
@@ -65,7 +65,7 @@ func storeContract(t *testing.T, s Store) {
 	// Connecting again (new key) replaces the row: the old key stops,
 	// counters start over.
 	k2 := NewKey()
-	if err := s.Save(ctx, "sub-ana", "ana@example.com", secrets, k2); err != nil {
+	if err := s.Save(ctx, "sub-ana", "ana@example.com", secrets, k2, nil); err != nil {
 		t.Fatal(err)
 	}
 	if l, _ := s.ByKey(ctx, k1); l != nil {
@@ -81,9 +81,29 @@ func storeContract(t *testing.T, s Store) {
 
 	// A replaced key's failure doesn't break the new key's link.
 	_ = s.MarkBroken(ctx, "sub-ana", KeyHash(k1))
-	if l, _ := s.Get(ctx, "sub-ana"); l == nil || l.Broken || !bytes.Equal(l.KeyHash, KeyHash(k2)) {
+	if l, _ := s.Get(ctx, "sub-ana"); l == nil || l.Broken || !bytes.Equal(l.KeyHash, KeyHash(k2)) || l.Effective().String() != "" {
 		t.Errorf("broken by the old key: %+v", l)
 	}
+	// Permissions: made with, narrowed at once, never widened.
+	k3 := NewKey()
+	_ = s.Save(ctx, "sub-ana", "ana@example.com", secrets, k3, NewPerms(Upload, Change))
+	l, _ = s.ByKey(ctx, k3)
+	if l.Granted.String() != "change,upload" || l.Effective().String() != "change,upload" {
+		t.Fatalf("granted %q perms %q", l.Granted.String(), l.Perms.String())
+	}
+	if _, err := s.Unlock(l, k3); err != nil {
+		t.Errorf("unlock with the granted set: %v", err)
+	}
+	_ = s.Narrow(ctx, "sub-ana", KeyHash(k3), NewPerms(Upload))
+	_ = s.Narrow(ctx, "sub-ana", KeyHash(k3), NewPerms(AllPerms...))
+	_ = s.Narrow(ctx, "sub-ana", KeyHash(k2), NewPerms()) // a replaced key: no effect
+	if l, _ = s.ByKey(ctx, k3); l.Effective().String() != "upload" || l.Granted.String() != "change,upload" {
+		t.Errorf("after narrowing: %q / %q", l.Effective().String(), l.Granted.String())
+	}
+	if _, err := s.Unlock(l, k3); err != nil {
+		t.Errorf("narrowing broke the secrets: %v", err)
+	}
+	k2 = k3
 	_ = s.MarkBroken(ctx, "sub-ana", KeyHash(k2))
 	if l, _ := s.Get(ctx, "sub-ana"); l == nil || !l.Broken {
 		t.Errorf("not marked broken: %+v", l)
@@ -106,7 +126,7 @@ func storeContract(t *testing.T, s Store) {
 	// Expiry: bob's key, unused since it was made, is switched off; a
 	// tombstone says so until it is forgotten.
 	kc := NewKey()
-	_ = s.Save(ctx, "sub-cy", "cy@example.com", secrets, kc)
+	_ = s.Save(ctx, "sub-cy", "cy@example.com", secrets, kc, nil)
 	_ = s.AddActivity(ctx, map[Of]Activity{OfKey("sub-cy", KeyHash(kc)): {LastUsed: time.Now().Add(time.Hour), Reads: 1}})
 	gone, err := s.Expire(ctx, time.Now().Add(time.Minute), time.Now().Add(-time.Hour))
 	if err != nil || !slices.Contains(gone, "sub-bob") || slices.Contains(gone, "sub-cy") {
@@ -126,7 +146,7 @@ func storeContract(t *testing.T, s Store) {
 	}
 	// Connecting again removes the note; tombstones are forgotten with
 	// the link and after 180 days.
-	_ = s.Save(ctx, "sub-bob", "bob@example.com", secrets, NewKey())
+	_ = s.Save(ctx, "sub-bob", "bob@example.com", secrets, NewKey(), nil)
 	if at, _ := s.ExpiredFor(ctx, "sub-bob"); at != nil {
 		t.Error("note shown while connected")
 	}
@@ -139,13 +159,13 @@ func storeContract(t *testing.T, s Store) {
 	}
 	// Switched off, then Disconnect: no tombstone is left.
 	kd := NewKey()
-	_ = s.Save(ctx, "sub-dee", "dee@example.com", secrets, kd)
+	_ = s.Save(ctx, "sub-dee", "dee@example.com", secrets, kd, nil)
 	_, _ = s.Expire(ctx, time.Now().Add(time.Minute), time.Now().Add(-time.Hour))
 	_ = s.Delete(ctx, "sub-dee")
 	if at, _ := s.ExpiredKey(ctx, kd); at != nil {
 		t.Error("Delete kept the tombstone")
 	}
-	_ = s.Save(ctx, "sub-old", "o@example.com", secrets, kd)
+	_ = s.Save(ctx, "sub-old", "o@example.com", secrets, kd, nil)
 	_, _ = s.Expire(ctx, time.Now().Add(time.Minute), time.Now().Add(-time.Hour))
 	_, _ = s.Expire(ctx, time.Now().Add(-24*time.Hour), time.Now().Add(time.Hour))
 	if at, _ := s.ExpiredKey(ctx, kd); at != nil {
@@ -194,7 +214,7 @@ func TestPostgresStoreContract(t *testing.T) {
 	// seal key alone doesn't open it.
 	var sealed, salt, keyHash []byte
 	k := NewKey()
-	_ = p.Save(ctx, "sub-raw", "raw@example.com", secrets, k)
+	_ = p.Save(ctx, "sub-raw", "raw@example.com", secrets, k, nil)
 	if err := p.pool.QueryRow(ctx, `SELECT sealed, salt, key_hash FROM links WHERE subject = 'sub-raw'`).Scan(&sealed, &salt, &keyHash); err != nil {
 		t.Fatal(err)
 	}
@@ -205,9 +225,35 @@ func TestPostgresStoreContract(t *testing.T) {
 	if err != nil || bytes.Contains(inner, []byte("token")) {
 		t.Errorf("seal key alone: %v", err)
 	}
-	if _, err := z.unlock("sub-raw", NewKey(), sealed, salt); err == nil {
+	if _, err := z.unlock("sub-raw", NewKey(), nil, sealed, salt); err == nil {
 		t.Error("opened with a wrong key")
 	}
+	// A database writer can narrow, never widen: a widened current set is
+	// cut to the granted one; a changed granted set makes Unlock fail.
+	if _, err := p.pool.Exec(ctx, `UPDATE links SET perms = 'change,trash,upload' WHERE subject = 'sub-raw'`); err != nil {
+		t.Fatal(err)
+	}
+	if l, _ := p.ByKey(ctx, k); l == nil || l.Effective().String() != "" {
+		t.Errorf("widened perms column: %+v", l)
+	} else if _, err := p.Unlock(l, k); err != nil {
+		t.Errorf("unlock: %v", err)
+	}
+	if _, err := p.pool.Exec(ctx, `UPDATE links SET granted = 'trash' WHERE subject = 'sub-raw'`); err != nil {
+		t.Fatal(err)
+	}
+	if l, _ := p.ByKey(ctx, k); l == nil {
+		t.Error("row gone")
+	} else if _, err := p.Unlock(l, k); err == nil {
+		t.Error("unlocked with a changed granted set")
+	}
+	// An older row (no granted set) asks to reconnect.
+	if _, err := p.pool.Exec(ctx, `UPDATE links SET granted = NULL WHERE subject = 'sub-raw'`); err != nil {
+		t.Fatal(err)
+	}
+	if l, _ := p.ByKey(ctx, k); l == nil || !l.Broken || l.Effective().String() != "" {
+		t.Errorf("row without granted: %+v", l)
+	}
+	_ = p.Save(ctx, "sub-raw", "raw@example.com", secrets, k, nil)
 	// An old-format row (no salt) asks to reconnect.
 	if _, err := p.pool.Exec(ctx, `UPDATE links SET salt = NULL WHERE subject = 'sub-raw'`); err != nil {
 		t.Fatal(err)

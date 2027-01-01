@@ -66,6 +66,13 @@ devenv shell -- bash -c 'gofumpt -l . && golines --max-len=160 --dry-run . && go
 - Media is inline only for the types in `immich.inlineTypes`; everything
   else is an `application/octet-stream` attachment.
 - A valid API key is looked up before any failed-auth limit applies.
+- Every authenticated route needs an entry in `immich.routePerms` (our
+  permission + Immich's name): `Handler` panics without one and a test
+  checks both ways. Permission checks run before unlocking and before any
+  museum call. A new write kind gets a `store.Perm` (page, README table,
+  `AllPerms`) rather than riding on an existing one silently. Effective
+  permissions are `perms ∩ granted ∩ the grant the library was opened
+  with`; `granted` is in the inner AAD: never widen without the password.
 - Only the API key opens a person's Ente secrets (`store.Unlock`; inner
   HKDF layer from the key, outer `ENTE_IMMICH_SEAL_KEY`). Nothing may need
   them without a request: no background job, no code path that opens a

@@ -15,3 +15,14 @@ document.addEventListener("click", async (event) => {
     if (source.select) source.select();
   }
 });
+
+// Permission presets: <button data-preset="none|all"> unticks or ticks the
+// enabled permission boxes of its form. Shown only when this script runs.
+for (const p of document.querySelectorAll(".presets")) p.hidden = false;
+document.addEventListener("click", (event) => {
+  const button = event.target.closest("button[data-preset]");
+  if (!button) return;
+  for (const box of button.form.querySelectorAll('input[name="perm"]:not(:disabled)')) {
+    box.checked = button.dataset.preset === "all";
+  }
+});

@@ -43,6 +43,7 @@ func randomKey() []byte {
 
 func (m *Memory) copyOf(l *memLink) *Link {
 	c := l.Link
+	c.Granted, c.Perms = ParsePerms(l.Granted.String()), ParsePerms(l.Perms.String())
 	c.HasKey, c.KeyHash = l.keyHash != nil, l.keyHash
 	return &c
 }
@@ -75,20 +76,43 @@ func (m *Memory) ByKey(_ context.Context, apiKey string) (*Link, error) {
 
 // Unlock implements Store.
 func (m *Memory) Unlock(l *Link, apiKey string) (ente.Secrets, error) {
-	return m.sealer.unlock(l.Subject, apiKey, l.sealed, l.salt)
+	return m.sealer.unlock(l.Subject, apiKey, l.Granted, l.sealed, l.salt)
 }
 
 // Save implements Store.
-func (m *Memory) Save(_ context.Context, subject, email string, s ente.Secrets, apiKey string) error {
-	sealed, salt, err := m.sealer.lock(subject, apiKey, s)
+func (m *Memory) Save(_ context.Context, subject, email string, s ente.Secrets, apiKey string, granted Perms) error {
+	sealed, salt, err := m.sealer.lock(subject, apiKey, granted, s)
 	if err != nil {
 		return err
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.forgetTombstones(subject)
-	m.links[subject] = &memLink{Link: Link{Subject: subject, Email: email, Created: m.Now(), sealed: sealed, salt: salt}, keyHash: KeyHash(apiKey)}
+	m.links[subject] = &memLink{Link: Link{
+		Subject: subject, Email: email, Created: m.Now(), sealed: sealed, salt: salt,
+		Granted: ParsePerms(granted.String()), Perms: ParsePerms(granted.String()),
+	}, keyHash: KeyHash(apiKey)}
 	return nil
+}
+
+// Narrow implements Store.
+func (m *Memory) Narrow(_ context.Context, subject string, keyHash []byte, perms Perms) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if l := m.links[subject]; l != nil && bytes.Equal(l.keyHash, keyHash) {
+		l.Perms = perms.And(l.Perms)
+	}
+	return nil
+}
+
+// Tamper sets a link's stored permission columns as a database writer
+// could (tests).
+func (m *Memory) Tamper(subject string, granted, perms Perms) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if l := m.links[subject]; l != nil {
+		l.Granted, l.Perms = granted, perms
+	}
 }
 
 // MarkBroken implements Store.

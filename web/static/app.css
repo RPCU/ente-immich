@@ -74,6 +74,12 @@ input.secret { width: 100%; box-sizing: border-box; }
 .status dd { margin: 0; }
 .apps { display: grid; gap: 10px; padding-left: 20px; margin: 0; }
 input[disabled] { opacity: .8; }
+fieldset.perms { border: 1px solid var(--line); border-radius: 12px; padding: 10px 14px; margin: 0; display: grid; gap: 8px; }
+fieldset.perms legend { padding: 0 6px; font-size: 14px; color: var(--dim); }
+form.perms { display: grid; gap: 8px; }
+label.check { display: flex; gap: 10px; align-items: baseline; color: inherit; }
+label.check input[disabled] + b { opacity: .5; }
+.presets { display: flex; flex-wrap: wrap; gap: 8px; margin: 0; }
 /* Account tabs: mirrors RPCU/ente-code web/static/app.css (its /apps tab is this
    page): keep both in step. */
 .top { gap: 16px; flex-wrap: wrap; }

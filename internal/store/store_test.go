@@ -19,14 +19,14 @@ func TestLockNeedsBothKeys(t *testing.T) {
 		t.Fatal(err)
 	}
 	key := NewKey()
-	sealed, salt, err := z.lock("sub-ana", key, secrets)
+	sealed, salt, err := z.lock("sub-ana", key, nil, secrets)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if bytes.Contains(sealed, []byte("token")) || bytes.Contains(sealed, secrets.MasterKey) {
 		t.Error("the blob holds a secret in clear")
 	}
-	got, err := z.unlock("sub-ana", key, sealed, salt)
+	got, err := z.unlock("sub-ana", key, nil, sealed, salt)
 	if err != nil || got.UserID != 7 || string(got.Token) != "token" || !bytes.Equal(got.MasterKey, secrets.MasterKey) {
 		t.Fatalf("%+v %v", got, err)
 	}
@@ -39,14 +39,14 @@ func TestLockNeedsBothKeys(t *testing.T) {
 		t.Error("the seal key alone reveals a secret")
 	}
 	for name, try := range map[string]func() error{
-		"wrong key":     func() error { _, err := z.unlock("sub-ana", NewKey(), sealed, salt); return err },
-		"other subject": func() error { _, err := z.unlock("sub-bo", key, sealed, salt); return err },
-		"other salt":    func() error { _, err := z.unlock("sub-ana", key, sealed, bytes.Repeat([]byte{1}, 32)); return err },
-		"no salt":       func() error { _, err := z.unlock("sub-ana", key, sealed, nil); return err },
-		"not a key":     func() error { _, err := z.unlock("sub-ana", "hunter2", sealed, salt); return err },
+		"wrong key":     func() error { _, err := z.unlock("sub-ana", NewKey(), nil, sealed, salt); return err },
+		"other subject": func() error { _, err := z.unlock("sub-bo", key, nil, sealed, salt); return err },
+		"other salt":    func() error { _, err := z.unlock("sub-ana", key, nil, sealed, bytes.Repeat([]byte{1}, 32)); return err },
+		"no salt":       func() error { _, err := z.unlock("sub-ana", key, nil, sealed, nil); return err },
+		"not a key":     func() error { _, err := z.unlock("sub-ana", "hunter2", nil, sealed, salt); return err },
 		"other seal key": func() error {
 			o, _ := NewSealer(bytes.Repeat([]byte{8}, 32))
-			_, err := o.unlock("sub-ana", key, sealed, salt)
+			_, err := o.unlock("sub-ana", key, nil, sealed, salt)
 			return err
 		},
 	} {
@@ -54,7 +54,7 @@ func TestLockNeedsBothKeys(t *testing.T) {
 			t.Errorf("%s: opened", name)
 		}
 	}
-	again, salt2, _ := z.lock("sub-ana", key, secrets)
+	again, salt2, _ := z.lock("sub-ana", key, nil, secrets)
 	if bytes.Equal(sealed, again) || bytes.Equal(salt, salt2) {
 		t.Error("nonce or salt not random")
 	}
@@ -84,5 +84,39 @@ func TestActivityAdd(t *testing.T) {
 	a = a.Add(Activity{LastUsed: t1, Via: "inside RPCU", App: "Dawarich", Reads: 2, Trashed: 1})
 	if a.App != "TREK" || a.Reads != 3 || a.Trashed != 1 || !a.LastUsed.Equal(t2) {
 		t.Errorf("%+v", a)
+	}
+}
+
+func TestPerms(t *testing.T) {
+	p := ParsePerms("trash,bogus,upload,,upload")
+	if p.String() != "trash,upload" || !p.Has(Upload) || p.Has(Change) || !p.Has("") {
+		t.Errorf("%q", p.String())
+	}
+	if NewPerms().String() != "" || ParsePerms("").String() != "" {
+		t.Error("see only")
+	}
+	all := NewPerms(AllPerms...)
+	if all.String() != "change,trash,upload" || p.And(NewPerms(Upload, Change)).String() != "upload" ||
+		!p.Within(all) || all.Within(p) || !NewPerms().Within(p) {
+		t.Error("set operations")
+	}
+}
+
+// The granted set is bound to the secrets: opening with another set fails.
+func TestGrantedPermsBoundToSecrets(t *testing.T) {
+	z, _ := NewSealer(bytes.Repeat([]byte{9}, 32))
+	key := NewKey()
+	up := NewPerms(Upload)
+	sealed, salt, err := z.lock("sub-ana", key, up, secrets)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := z.unlock("sub-ana", key, NewPerms(Upload), sealed, salt); err != nil {
+		t.Errorf("same set: %v", err)
+	}
+	for _, other := range []Perms{nil, NewPerms(AllPerms...), NewPerms(Upload, Trash)} {
+		if _, err := z.unlock("sub-ana", key, other, sealed, salt); err == nil {
+			t.Errorf("opened with %q", other.String())
+		}
 	}
 }

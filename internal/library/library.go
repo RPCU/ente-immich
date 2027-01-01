@@ -67,6 +67,8 @@ type Library struct {
 	// lifeMu guards inUse (requests using the library); dropped is set
 	// once it leaves the registry: no new use or write, keys wiped when
 	// the last use ends.
+	// grant is set once, before the library is shared.
+	grant   string
 	lifeMu  sync.Mutex
 	inUse   int
 	dropped atomic.Bool
@@ -501,8 +503,9 @@ func (r *Registry) SetClock(now func() time.Time) { r.now = now }
 // Get returns the person's library for the key with this hash, in use until
 // Release, opening the secrets with unlock when it isn't in memory (or was
 // made with another key). If the link changed while unlock ran, the opened
-// secrets are wiped and Get returns ErrStale.
-func (r *Registry) Get(subject string, keyHash []byte, unlock func() (ente.Secrets, error)) (*Library, error) {
+// secrets are wiped and Get returns ErrStale. unlock also returns a grant
+// (what the opened secrets were verified for), kept with the library.
+func (r *Registry) Get(subject string, keyHash []byte, unlock func() (ente.Secrets, string, error)) (*Library, error) {
 	r.mu.Lock()
 	if l := r.hit(subject, keyHash); l != nil {
 		r.mu.Unlock()
@@ -510,7 +513,7 @@ func (r *Registry) Get(subject string, keyHash []byte, unlock func() (ente.Secre
 	}
 	gen := r.gen[subject]
 	r.mu.Unlock()
-	s, err := unlock()
+	s, grant, err := unlock()
 	if err != nil {
 		return nil, err
 	}
@@ -528,6 +531,7 @@ func (r *Registry) Get(subject string, keyHash []byte, unlock func() (ente.Secre
 		c.lib.drop()
 	}
 	l := newLibrary(r.museum, s, r.now)
+	l.grant = grant
 	l.acquire()
 	r.libs[subject] = &cached{lib: l, keyHash: append([]byte(nil), keyHash...), used: r.now()}
 	return l, nil
@@ -556,7 +560,7 @@ func (r *Registry) Release(subject string, l *Library) {
 // Put keeps a library made with these secrets for the key with this hash
 // (after connecting: the secrets are in memory already), in use until
 // Release, dropping any other. It makes copies being opened stale.
-func (r *Registry) Put(subject string, keyHash []byte, s ente.Secrets) *Library {
+func (r *Registry) Put(subject string, keyHash []byte, s ente.Secrets, grant string) *Library {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.gen[subject]++
@@ -564,10 +568,14 @@ func (r *Registry) Put(subject string, keyHash []byte, s ente.Secrets) *Library 
 		c.lib.drop()
 	}
 	l := newLibrary(r.museum, s, r.now)
+	l.grant = grant
 	l.acquire()
 	r.libs[subject] = &cached{lib: l, keyHash: append([]byte(nil), keyHash...), used: r.now()}
 	return l
 }
+
+// Grant is what the library's secrets were verified for when opened.
+func (l *Library) Grant() string { return l.grant }
 
 // Peek returns the person's library if it is in memory, else nil (for
 // its stats only: use Use to call museum with it).

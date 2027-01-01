@@ -41,9 +41,17 @@ type Link struct {
 	// Created is when the person connected (and the key was made).
 	Created  time.Time
 	Activity Activity
+	// Granted are the permissions the key was made with (bound to the
+	// locked secrets: Unlock fails if they were changed); Perms what it may
+	// do now, which can only be narrower (Effective).
+	Granted, Perms Perms
 
 	sealed, salt []byte
 }
+
+// Effective is what the key may do: the current set, never beyond what it
+// was made with (a database writer can narrow it, not widen it).
+func (l *Link) Effective() Perms { return l.Perms.And(l.Granted) }
 
 // Activity is how a link's key was used since it was made.
 type Activity struct {
@@ -79,10 +87,15 @@ func (a Activity) Add(d Activity) Activity {
 type Store interface {
 	Get(ctx context.Context, subject string) (*Link, error)
 	ByKey(ctx context.Context, apiKey string) (*Link, error)
-	// Unlock opens a link's Ente secrets with its API key.
+	// Unlock opens a link's Ente secrets with its API key, checking that
+	// l.Granted is what they were locked with.
 	Unlock(l *Link, apiKey string) (ente.Secrets, error)
-	// Save links the person with a new API key, replacing any link they had.
-	Save(ctx context.Context, subject, email string, s ente.Secrets, apiKey string) error
+	// Save links the person with a new API key with these permissions,
+	// replacing any link they had.
+	Save(ctx context.Context, subject, email string, s ente.Secrets, apiKey string, granted Perms) error
+	// Narrow takes permissions away from the link of the key with this
+	// hash (the new set is intersected with the current one: never wider).
+	Narrow(ctx context.Context, subject string, keyHash []byte, perms Perms) error
 	// MarkBroken marks the link broken if it still has this key (a request
 	// of a replaced key must not break the new one).
 	MarkBroken(ctx context.Context, subject string, keyHash []byte) error
@@ -138,6 +151,9 @@ func ValidKey(apiKey string) bool {
 
 const (
 	hkdfInfo = "ente-immich secrets v2"
+	// innerAAD binds the inner layer to the subject and the granted
+	// permissions: changing either in the database makes Unlock fail.
+	aadSep   = "\x00perms="
 	saltSize = 32
 )
 
@@ -191,9 +207,11 @@ func innerKey(apiKey string, salt []byte) ([]byte, error) {
 	return hkdf.Key(sha256.New, ikm, salt, hkdfInfo, chacha20poly1305.KeySize)
 }
 
-// lock encrypts s with the API key (inside) and the seal key (outside),
-// with a new salt.
-func (z *Sealer) lock(subject, apiKey string, s ente.Secrets) (sealed, salt []byte, err error) {
+func innerAAD(subject string, granted Perms) string { return subject + aadSep + granted.String() }
+
+// lock encrypts s with the API key (inside, bound to the subject and the
+// granted permissions) and the seal key (outside), with a new salt.
+func (z *Sealer) lock(subject, apiKey string, granted Perms, s ente.Secrets) (sealed, salt []byte, err error) {
 	salt = make([]byte, saltSize)
 	if _, err := rand.Read(salt); err != nil {
 		return nil, nil, err
@@ -208,7 +226,7 @@ func (z *Sealer) lock(subject, apiKey string, s ente.Secrets) (sealed, salt []by
 		return nil, nil, err
 	}
 	defer wipe(plain)
-	inner, err := seal(k, subject, plain)
+	inner, err := seal(k, innerAAD(subject, granted), plain)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -217,7 +235,7 @@ func (z *Sealer) lock(subject, apiKey string, s ente.Secrets) (sealed, salt []by
 }
 
 // unlock opens what lock made. Both the seal key and the API key are needed.
-func (z *Sealer) unlock(subject, apiKey string, sealed, salt []byte) (ente.Secrets, error) {
+func (z *Sealer) unlock(subject, apiKey string, granted Perms, sealed, salt []byte) (ente.Secrets, error) {
 	var s ente.Secrets
 	inner, err := open(z.key, subject, sealed)
 	if err != nil {
@@ -228,7 +246,7 @@ func (z *Sealer) unlock(subject, apiKey string, sealed, salt []byte) (ente.Secre
 		return s, err
 	}
 	defer wipe(k)
-	plain, err := open(k, subject, inner)
+	plain, err := open(k, innerAAD(subject, granted), inner)
 	if err != nil {
 		return s, err
 	}

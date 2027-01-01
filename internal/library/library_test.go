@@ -62,7 +62,7 @@ func setup(t *testing.T) *fixture {
 	f.reg = NewRegistry(c)
 	f.reg.now = func() time.Time { return f.clock }
 	f.secrets = s
-	f.lib = f.reg.Put("sub-ana", []byte("hash-1"), s)
+	f.lib = f.reg.Put("sub-ana", []byte("hash-1"), s, "")
 	if err := f.lib.Fresh(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -374,9 +374,9 @@ func TestRegistryDropsIdleLibraries(t *testing.T) {
 	f := setup(t)
 	ctx := context.Background()
 	unlocks := 0
-	unlock := func() (ente.Secrets, error) {
+	unlock := func() (ente.Secrets, string, error) {
 		unlocks++
-		return ente.Secrets{}, errors.New("not expected")
+		return ente.Secrets{}, "", errors.New("not expected")
 	}
 	use := func() {
 		t.Helper()
@@ -466,16 +466,16 @@ func TestRegistryStaleUnlock(t *testing.T) {
 	for name, change := range map[string]func(r *Registry){
 		"disconnect": func(r *Registry) { r.Forget("sub-ana") },
 		"new key": func(r *Registry) {
-			r.Release("sub-ana", r.Put("sub-ana", []byte("hash-2"), ente.Secrets{UserID: 1, Token: []byte("t2"), MasterKey: bytes.Repeat([]byte{3}, 32)}))
+			r.Release("sub-ana", r.Put("sub-ana", []byte("hash-2"), ente.Secrets{UserID: 1, Token: []byte("t2"), MasterKey: bytes.Repeat([]byte{3}, 32)}, ""))
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := setup(t)
 			f.reg.Forget("sub-ana")
 			opened := ente.Secrets{UserID: 1, Token: []byte("t1"), MasterKey: bytes.Repeat([]byte{5}, 32)}
-			_, err := f.reg.Get("sub-ana", []byte("hash-1"), func() (ente.Secrets, error) {
+			_, err := f.reg.Get("sub-ana", []byte("hash-1"), func() (ente.Secrets, string, error) {
 				change(f.reg) // happens while the row is being opened
-				return opened, nil
+				return opened, "", nil
 			})
 			if !errors.Is(err, ErrStale) {
 				t.Fatalf("err %v", err)
@@ -494,11 +494,11 @@ func TestRegistryStaleUnlock(t *testing.T) {
 	f := setup(t)
 	f.reg.Forget("sub-ana")
 	var first *Library
-	second, err := f.reg.Get("sub-ana", []byte("hash-1"), func() (ente.Secrets, error) {
-		first, _ = f.reg.Get("sub-ana", []byte("hash-1"), func() (ente.Secrets, error) {
-			return ente.Secrets{Token: []byte("a"), MasterKey: make([]byte, 32)}, nil
+	second, err := f.reg.Get("sub-ana", []byte("hash-1"), func() (ente.Secrets, string, error) {
+		first, _ = f.reg.Get("sub-ana", []byte("hash-1"), func() (ente.Secrets, string, error) {
+			return ente.Secrets{Token: []byte("a"), MasterKey: make([]byte, 32)}, "", nil
 		})
-		return ente.Secrets{Token: []byte("b"), MasterKey: make([]byte, 32)}, nil
+		return ente.Secrets{Token: []byte("b"), MasterKey: make([]byte, 32)}, "", nil
 	})
 	if err != nil || first == nil || second != first {
 		t.Errorf("concurrent first requests: %v", err)
@@ -508,7 +508,7 @@ func TestRegistryStaleUnlock(t *testing.T) {
 func TestRegistryForgetAndNewKey(t *testing.T) {
 	f := setup(t)
 	s2 := ente.Secrets{UserID: f.secrets.UserID, Token: []byte("t2"), MasterKey: bytes.Repeat([]byte{3}, 32)}
-	l2, err := f.reg.Get("sub-ana", []byte("hash-2"), func() (ente.Secrets, error) { return s2, nil })
+	l2, err := f.reg.Get("sub-ana", []byte("hash-2"), func() (ente.Secrets, string, error) { return s2, "", nil })
 	if err != nil || l2 == f.lib {
 		t.Fatal("a new key reused the old library")
 	}

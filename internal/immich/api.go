@@ -128,7 +128,24 @@ func (a *API) Handler() http.Handler {
 	mux.HandleFunc("GET /api/server/config", a.serverConfig)
 	mux.HandleFunc("GET /api/server/media-types", a.mediaTypes)
 
-	authed := map[string]handler{
+	authed := a.routes()
+	for pattern, h := range authed {
+		n, ok := routePerms[pattern]
+		if !ok {
+			panic("no permission for route " + pattern)
+		}
+		mux.HandleFunc(pattern, a.authed(n, h))
+	}
+	// Anything else under /api is not something the bridge does.
+	mux.HandleFunc("/api/", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, http.StatusNotFound, message("Not supported by the Ente bridge"))
+	})
+	return a.logged(apiHeaders(mux))
+}
+
+// routes are the authenticated routes; each needs a routePerms entry.
+func (a *API) routes() map[string]handler {
+	return map[string]handler{
 		"GET /api/server/about":               a.about,
 		"GET /api/users/me":                   a.me,
 		"POST /api/search/metadata":           a.searchMetadata,
@@ -144,6 +161,7 @@ func (a *API) Handler() http.Handler {
 		"GET /api/albums/{id}":                a.album,
 		"GET /api/map/markers":                a.mapMarkers,
 		"GET /api/people":                     a.people,
+		"GET /api/api-keys/me":                a.apiKeyMe,
 		// Writes (upload.go, edit.go, albumsw.go).
 		"POST /api/assets":                   a.upload,
 		"POST /api/assets/bulk-upload-check": a.bulkUploadCheck,
@@ -157,14 +175,6 @@ func (a *API) Handler() http.Handler {
 		"PUT /api/albums/{id}/assets":        a.albumAssets,
 		"DELETE /api/albums/{id}/assets":     a.albumAssets,
 	}
-	for pattern, h := range authed {
-		mux.HandleFunc(pattern, a.authed(h))
-	}
-	// Anything else under /api is not something the bridge does.
-	mux.HandleFunc("/api/", func(w http.ResponseWriter, _ *http.Request) {
-		writeJSON(w, http.StatusNotFound, message("Not supported by the Ente bridge"))
-	})
-	return a.logged(apiHeaders(mux))
 }
 
 // apiHeaders: no CORS (server-to-server), nothing sniffed or framed, and
@@ -242,6 +252,9 @@ func decode(w http.ResponseWriter, r *http.Request, v any) bool {
 type caller struct {
 	link *store.Link
 	lib  *library.Library
+	// perms is what the key may do: the link's effective set, within
+	// what its secrets were verified for.
+	perms store.Perms
 }
 
 type handler func(w http.ResponseWriter, r *http.Request, c caller)
@@ -301,7 +314,7 @@ const relinkMessage = "Ente refused this link: connect your Ente account again o
 // fresh. A valid key is looked up first and never slowed by others' wrong
 // attempts; wrong keys are limited per client and delayed past a global
 // budget.
-func (a *API) authed(next handler) http.HandlerFunc {
+func (a *API) authed(n need, next handler) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		key := apiKey(r)
 		if key == "" {
@@ -354,7 +367,15 @@ func (a *API) authed(next handler) http.HandlerFunc {
 		}
 		// Only this key opens the person's Ente secrets; they stay in
 		// memory while the key is used (library.IdleTTL).
-		lib, err := a.libs.Get(link.Subject, link.KeyHash, func() (ente.Secrets, error) { return a.store.Unlock(link, key) })
+		// Refused before the secrets are opened or museum is called.
+		if !link.Effective().Has(n.perm) {
+			forbidden(w, n)
+			return
+		}
+		lib, err := a.libs.Get(link.Subject, link.KeyHash, func() (ente.Secrets, string, error) {
+			s, err := a.store.Unlock(link, key) // fails if Granted was changed
+			return s, link.Granted.String(), err
+		})
 		switch {
 		case errors.Is(err, library.ErrStale):
 			// Disconnect or New key happened while this request opened
@@ -367,7 +388,12 @@ func (a *API) authed(next handler) http.HandlerFunc {
 			return
 		}
 		defer a.libs.Release(link.Subject, lib)
-		c := caller{link: link, lib: lib}
+		// Never beyond what the secrets were verified for when opened.
+		c := caller{link: link, lib: lib, perms: link.Effective().And(store.ParsePerms(lib.Grant()))}
+		if !c.perms.Has(n.perm) {
+			forbidden(w, n)
+			return
+		}
 		if err := lib.Fresh(authCtx); err != nil {
 			a.failure(authCtx, w, c, err)
 			return

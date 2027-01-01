@@ -90,7 +90,7 @@ func setup(t *testing.T) *fixture {
 		if email == "ana@example.com" {
 			f.tokenAna = base64.URLEncoding.EncodeToString(s.Token)
 		}
-		if err := f.store.Save(context.Background(), "sub-"+strings.Split(email, "@")[0], email, s, *key); err != nil {
+		if err := f.store.Save(context.Background(), "sub-"+strings.Split(email, "@")[0], email, s, *key, store.NewPerms(store.AllPerms...)); err != nil {
 			t.Fatal(err)
 		}
 	}

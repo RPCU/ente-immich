@@ -37,6 +37,10 @@ var migrations = []string{
 	`ALTER TABLE links ADD COLUMN IF NOT EXISTS uploads bigint NOT NULL DEFAULT 0`,
 	`ALTER TABLE links ADD COLUMN IF NOT EXISTS edits bigint NOT NULL DEFAULT 0`,
 	`ALTER TABLE links ADD COLUMN IF NOT EXISTS trashed bigint NOT NULL DEFAULT 0`,
+	// v3: the permissions the key was made with (bound to the secrets; NULL:
+	// an older row, which must reconnect) and its current, narrower ones.
+	`ALTER TABLE links ADD COLUMN IF NOT EXISTS granted text`,
+	`ALTER TABLE links ADD COLUMN IF NOT EXISTS perms text NOT NULL DEFAULT ''`,
 	// Keys switched off after 90 days unused, kept 180 days for a clear
 	// message (no secrets: the link and its locked keys are gone).
 	`CREATE TABLE IF NOT EXISTS tombstones (
@@ -76,14 +80,16 @@ func Open(ctx context.Context, dsn string, sealer *Sealer) (*Postgres, error) {
 func (p *Postgres) Close() { p.pool.Close() }
 
 const columns = `subject, email, sealed, salt, broken, key_hash, created_at,
-  last_used_at, last_used_via, last_app, reads, uploads, edits, trashed`
+  last_used_at, last_used_via, last_app, reads, uploads, edits, trashed, granted, perms`
 
 func (p *Postgres) scan(row pgx.Row) (*Link, error) {
 	var l Link
 	var last *time.Time
+	var granted *string
+	var perms string
 	a := &l.Activity
 	err := row.Scan(&l.Subject, &l.Email, &l.sealed, &l.salt, &l.Broken, &l.KeyHash, &l.Created,
-		&last, &a.Via, &a.App, &a.Reads, &a.Uploads, &a.Edits, &a.Trashed)
+		&last, &a.Via, &a.App, &a.Reads, &a.Uploads, &a.Edits, &a.Trashed, &granted, &perms)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}
@@ -94,8 +100,12 @@ func (p *Postgres) scan(row pgx.Row) (*Link, error) {
 		a.LastUsed = *last
 	}
 	l.HasKey = l.KeyHash != nil
-	if l.salt == nil {
-		l.Broken = true // an old row: connect again
+	l.Perms = ParsePerms(perms)
+	if granted != nil {
+		l.Granted = ParsePerms(*granted)
+	}
+	if l.salt == nil || granted == nil {
+		l.Broken, l.Granted = true, Perms{} // an older row: connect again
 	}
 	return &l, nil
 }
@@ -115,13 +125,13 @@ func (p *Postgres) ByKey(ctx context.Context, apiKey string) (*Link, error) {
 
 // Unlock implements Store.
 func (p *Postgres) Unlock(l *Link, apiKey string) (ente.Secrets, error) {
-	return p.sealer.unlock(l.Subject, apiKey, l.sealed, l.salt)
+	return p.sealer.unlock(l.Subject, apiKey, l.Granted, l.sealed, l.salt)
 }
 
 // Save implements Store: a new row (salt, key, counters), whatever was
 // there.
-func (p *Postgres) Save(ctx context.Context, subject, email string, s ente.Secrets, apiKey string) error {
-	sealed, salt, err := p.sealer.lock(subject, apiKey, s)
+func (p *Postgres) Save(ctx context.Context, subject, email string, s ente.Secrets, apiKey string, granted Perms) error {
+	sealed, salt, err := p.sealer.lock(subject, apiKey, granted, s)
 	if err != nil {
 		return err
 	}
@@ -134,12 +144,35 @@ func (p *Postgres) Save(ctx context.Context, subject, email string, s ente.Secre
 		return err
 	}
 	_, err = tx.Exec(ctx, `
-INSERT INTO links (subject, email, sealed, salt, key_hash) VALUES ($1, $2, $3, $4, $5)
-ON CONFLICT (subject) DO UPDATE SET email = $2, sealed = $3, salt = $4, key_hash = $5, broken = false,
+INSERT INTO links (subject, email, sealed, salt, key_hash, granted, perms) VALUES ($1, $2, $3, $4, $5, $6, $6)
+ON CONFLICT (subject) DO UPDATE SET email = $2, sealed = $3, salt = $4, key_hash = $5, granted = $6, perms = $6, broken = false,
   created_at = now(), updated_at = now(), last_used_at = NULL, last_used_via = '', last_app = '',
   reads = 0, uploads = 0, edits = 0, trashed = 0`,
-		subject, email, sealed, salt, KeyHash(apiKey))
+		subject, email, sealed, salt, KeyHash(apiKey), granted.String())
 	if err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+// Narrow implements Store.
+func (p *Postgres) Narrow(ctx context.Context, subject string, keyHash []byte, perms Perms) error {
+	tx, err := p.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	var current string
+	err = tx.QueryRow(ctx, `SELECT perms FROM links WHERE subject = $1 AND key_hash = $2 FOR UPDATE`, subject, keyHash).Scan(&current)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	next := perms.And(ParsePerms(current))
+	if _, err := tx.Exec(ctx, `UPDATE links SET perms = $3, updated_at = now() WHERE subject = $1 AND key_hash = $2`,
+		subject, keyHash, next.String()); err != nil {
 		return err
 	}
 	return tx.Commit(ctx)

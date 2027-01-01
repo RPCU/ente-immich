@@ -496,3 +496,100 @@ func TestLogsHoldNoEmail(t *testing.T) {
 		t.Errorf("logs: %s", logs)
 	}
 }
+
+// The connect form offers the permissions, see only by default, with the
+// presets (shown by the script) and the apps' hints.
+func TestConnectFormPermissions(t *testing.T) {
+	f := setup(t)
+	f.signIn(t)
+	_, page := f.do(t, "GET", "", nil)
+	for _, want := range []string{
+		`name="perm" value="upload">`, `name="perm" value="change">`, `name="perm" value="trash">`,
+		`data-preset="none"`, `data-preset="all"`, `class="presets" hidden`,
+		"Dawarich only reads", "plus <b>Upload</b> if you use its photo upload",
+	} {
+		if !strings.Contains(page, want) {
+			t.Errorf("form lacks %q", want)
+		}
+	}
+	if strings.Contains(page, "checked") {
+		t.Error("a permission is ticked by default")
+	}
+	key := f.connect(t)
+	if l, _ := f.store.ByKey(context.Background(), key); l == nil || l.Effective().String() != "" || l.Granted.String() != "" {
+		t.Errorf("default: %+v", l)
+	}
+}
+
+func TestConnectWithPermissions(t *testing.T) {
+	f := setup(t)
+	f.signIn(t)
+	_, page := f.post(t, "/link", "password", "pw", "perm", "upload")
+	key := keyPattern.FindString(page)
+	l, _ := f.store.ByKey(context.Background(), key)
+	if l == nil || l.Granted.String() != "upload" {
+		t.Fatalf("%+v", l)
+	}
+	if _, err := f.store.Unlock(l, key); err != nil {
+		t.Errorf("unlock: %v", err)
+	}
+	_, page = f.do(t, "GET", "", nil)
+	if !strings.Contains(page, `value="upload" checked>`) || !strings.Contains(page, `value="trash" disabled>`) || !strings.Contains(page, "This key may") {
+		t.Error("connected view doesn't show the permissions")
+	}
+	// Unknown permission names are dropped.
+	f.post(t, "/key")
+	_, page = f.do(t, "POST", "/link", url.Values{"csrf": {f.csrf}, "password": {"pw"}, "perm": {"change", "delete-forever", "trash"}})
+	l, _ = f.store.ByKey(context.Background(), keyPattern.FindString(page))
+	if l == nil || l.Granted.String() != "change,trash" {
+		t.Errorf("%+v", l)
+	}
+}
+
+// With two factors, the permissions chosen with the password are kept for
+// the code step.
+func TestTOTPKeepsPermissions(t *testing.T) {
+	f := setup(t)
+	f.ana.TOTP = "654321"
+	f.signIn(t)
+	f.post(t, "/link", "password", "pw", "perm", "trash")
+	_, page := f.post(t, "/link/code", "code", "654321")
+	if l, _ := f.store.ByKey(context.Background(), keyPattern.FindString(page)); l == nil || l.Granted.String() != "trash" {
+		t.Errorf("%+v", l)
+	}
+}
+
+// Unticking applies at once, without the password; adding one is refused
+// there (New key asks for the password) and New key ticks the current set.
+func TestNarrowAndWiden(t *testing.T) {
+	f := setup(t)
+	f.signIn(t)
+	_, page := f.do(t, "POST", "/link", url.Values{"csrf": {f.csrf}, "password": {"pw"}, "perm": {"upload", "change"}})
+	key := keyPattern.FindString(page)
+	_, page = f.post(t, "/perms", "perm", "upload")
+	l, _ := f.store.ByKey(context.Background(), key)
+	if l == nil || l.Effective().String() != "upload" || !strings.Contains(page, "Saved") {
+		t.Fatalf("narrow: %+v %s", l, page)
+	}
+	_, page = f.do(t, "POST", "/perms", url.Values{"csrf": {f.csrf}, "perm": {"upload", "trash"}})
+	if !strings.Contains(page, "Adding a permission needs a new key: RPCU can&#39;t re-lock your keys without your password.") {
+		t.Errorf("widen: %s", page)
+	}
+	if l, _ := f.store.ByKey(context.Background(), key); l.Effective().String() != "upload" {
+		t.Errorf("widened without a password: %q", l.Effective().String())
+	}
+	if !strings.Contains(page, "Adding a permission needs a new key") {
+		t.Error("connected view lacks the widening line")
+	}
+	_, page = f.post(t, "/key")
+	if !strings.Contains(page, `value="upload" checked>`) || !strings.Contains(page, `value="trash">`) {
+		t.Error("new key form doesn't start from the current permissions")
+	}
+	_, page = f.do(t, "POST", "/link", url.Values{"csrf": {f.csrf}, "password": {"pw"}, "perm": {"upload", "trash"}})
+	if l, _ := f.store.ByKey(context.Background(), keyPattern.FindString(page)); l == nil || l.Effective().String() != "trash,upload" {
+		t.Errorf("widen with new key: %+v", l)
+	}
+	if f.keyWorks(t, key) {
+		t.Error("old key kept")
+	}
+}

@@ -79,6 +79,7 @@ type Server struct {
 // pending is a login waiting for its two-factor code, in memory only.
 type pending struct {
 	login   *ente.Pending
+	perms   store.Perms
 	expires time.Time
 }
 
@@ -95,7 +96,13 @@ func New(cfg config.Config, log *slog.Logger, a Authenticator, l Linker, s store
 			}
 			return t.UTC().Format("2 January 2006, 15:04 UTC")
 		},
-		"day": func(t time.Time) string { return t.UTC().Format("2 January 2006") },
+		"day":      func(t time.Time) string { return t.UTC().Format("2 January 2006") },
+		"has":      func(p store.Perms, name string) bool { return p[store.Perm(name)] },
+		"allperms": func() store.Perms { return store.NewPerms(store.AllPerms...) },
+		// boxes gives the permission boxes what is ticked and what may be.
+		"boxes": func(checked, allowed store.Perms) map[string]store.Perms {
+			return map[string]store.Perms{"Checked": checked, "Allowed": allowed}
+		},
 	}).ParseFS(web.FS, "templates/*.html")
 	if err != nil {
 		return nil, err
@@ -138,6 +145,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST "+b+"/link/cancel", s.withSession(s.linkCancel))
 	mux.HandleFunc("POST "+b+"/key", s.withSession(s.newKey))
 	mux.HandleFunc("POST "+b+"/unlink", s.withSession(s.unlink))
+	mux.HandleFunc("POST "+b+"/perms", s.withSession(s.narrow))
 	mux.HandleFunc("/", http.NotFound)
 	return headers(mux)
 }
@@ -241,6 +249,8 @@ type page struct {
 	Base string
 	// Rekey asks for the password again to make a new key.
 	Rekey bool
+	// Perms is what the key may do now; Choose what the connect form ticks.
+	Perms, Choose store.Perms
 	// Expired is when the person's last key was switched off (zero: never).
 	Expired time.Time
 	// Activity is the key's use since it was made; LastUsed says it in
@@ -285,6 +295,7 @@ func (s *Server) show(w http.ResponseWriter, r *http.Request, sess session, extr
 	p.Email, p.CSRF, p.PublicURL, p.InternalURL = sess.Email, sess.CSRF, s.cfg.APIPublicURL, s.cfg.ImmichURL
 	if link != nil {
 		p.Linked, p.Broken, p.HasKey, p.Since = true, link.Broken, link.HasKey, link.Created
+		p.Perms = link.Effective()
 		p.Activity = link.Activity.Add(s.act.Pending(sess.Subject, link.KeyHash))
 		if !p.Activity.LastUsed.IsZero() {
 			p.LastUsed = activity.Ago(p.Activity.LastUsed, s.now())
@@ -299,6 +310,9 @@ func (s *Server) show(w http.ResponseWriter, r *http.Request, sess session, extr
 		p.Expired = *at
 	}
 	p.NeedCode = s.hasPending(sess.Subject)
+	if p.Choose == nil {
+		p.Choose = store.Perms{} // see only, unless a form chose otherwise
+	}
 	status := http.StatusOK
 	if p.Problem != "" {
 		status = http.StatusBadRequest
@@ -361,7 +375,7 @@ func (s *Server) allow(subject string) bool {
 
 // setPending keeps a login waiting for its code (nil drops it), wiping the
 // key of the one it replaces and of any that expired.
-func (s *Server) setPending(subject string, p *ente.Pending) {
+func (s *Server) setPending(subject string, p *ente.Pending, perms store.Perms) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := s.now()
@@ -372,23 +386,32 @@ func (s *Server) setPending(subject string, p *ente.Pending) {
 		}
 	}
 	if p != nil {
-		s.pending[subject] = pending{login: p, expires: now.Add(pendingTTL)}
+		s.pending[subject] = pending{login: p, perms: perms, expires: now.Add(pendingTTL)}
 		// Wiped on time even if nobody comes back.
 		time.AfterFunc(pendingTTL, p.Wipe)
 	}
 }
 
-func (s *Server) getPending(subject string) *ente.Pending {
+func (s *Server) getPending(subject string) (*ente.Pending, store.Perms) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	p, ok := s.pending[subject]
 	if !ok || s.now().After(p.expires) {
-		return nil
+		return nil, nil
 	}
-	return p.login
+	return p.login, p.perms
 }
 
-func (s *Server) hasPending(subject string) bool { return s.getPending(subject) != nil }
+func (s *Server) hasPending(subject string) bool { p, _ := s.getPending(subject); return p != nil }
+
+// formPerms reads the ticked permission boxes.
+func formPerms(r *http.Request) store.Perms {
+	var ps []store.Perm
+	for _, v := range r.PostForm["perm"] {
+		ps = append(ps, store.Perm(v))
+	}
+	return store.NewPerms(ps...)
+}
 
 // The answers to failed connections, in plain words.
 var linkProblems = map[error]string{
@@ -427,8 +450,9 @@ func (s *Server) throttled(w http.ResponseWriter, r *http.Request, sess session)
 
 func (s *Server) link(w http.ResponseWriter, r *http.Request, sess session) {
 	password := r.PostForm.Get("password")
+	perms := formPerms(r)
 	if password == "" {
-		s.show(w, r, sess, page{Problem: "Enter your Ente master password."})
+		s.show(w, r, sess, page{Problem: "Enter your Ente master password.", Choose: perms})
 		return
 	}
 	ctx, release := s.throttled(w, r, sess)
@@ -436,19 +460,19 @@ func (s *Server) link(w http.ResponseWriter, r *http.Request, sess session) {
 		return
 	}
 	defer release()
-	s.setPending(sess.Subject, nil)
+	s.setPending(sess.Subject, nil, nil)
 	// Always the verified RPCU email: nobody can connect someone else's account.
 	secrets, p, err := s.linker.Login(ctx, sess.Email, password)
 	if errors.Is(err, ente.ErrNeedTOTP) && p != nil {
-		s.setPending(sess.Subject, p)
+		s.setPending(sess.Subject, p, perms)
 		s.show(w, r, sess, page{})
 		return
 	}
-	s.finish(ctx, w, r, sess, secrets, err)
+	s.finish(ctx, w, r, sess, secrets, perms, err)
 }
 
 func (s *Server) linkCode(w http.ResponseWriter, r *http.Request, sess session) {
-	p := s.getPending(sess.Subject)
+	p, perms := s.getPending(sess.Subject)
 	if p == nil {
 		s.show(w, r, sess, page{Problem: "The code step expired. Enter your master password again."})
 		return
@@ -465,24 +489,24 @@ func (s *Server) linkCode(w http.ResponseWriter, r *http.Request, sess session) 
 	defer release()
 	secrets, err := s.linker.CompleteTOTP(ctx, p, code)
 	if !errors.Is(err, ente.ErrWrongTOTP) {
-		s.setPending(sess.Subject, nil)
+		s.setPending(sess.Subject, nil, nil)
 	}
-	s.finish(ctx, w, r, sess, secrets, err)
+	s.finish(ctx, w, r, sess, secrets, perms, err)
 }
 
 func (s *Server) linkCancel(w http.ResponseWriter, r *http.Request, sess session) {
-	s.setPending(sess.Subject, nil)
+	s.setPending(sess.Subject, nil, nil)
 	s.show(w, r, sess, page{})
 }
 
 // finish saves a successful connection (with a new key) or explains why it
 // failed.
-func (s *Server) finish(ctx context.Context, w http.ResponseWriter, r *http.Request, sess session, secrets ente.Secrets, err error) {
+func (s *Server) finish(ctx context.Context, w http.ResponseWriter, r *http.Request, sess session, secrets ente.Secrets, perms store.Perms, err error) {
 	if err != nil {
 		for known, text := range linkProblems {
 			if errors.Is(err, known) {
 				s.log.Info("link refused", "sub", sess.Subject, "reason", known.Error())
-				s.show(w, r, sess, page{Problem: text})
+				s.show(w, r, sess, page{Problem: text, Choose: perms})
 				return
 			}
 		}
@@ -495,7 +519,7 @@ func (s *Server) finish(ctx context.Context, w http.ResponseWriter, r *http.Requ
 	// nothing else can open them, so an old key can't be kept.
 	key := store.NewKey()
 	if err == nil {
-		err = s.store.Save(ctx, sess.Subject, sess.Email, secrets, key)
+		err = s.store.Save(ctx, sess.Subject, sess.Email, secrets, key, perms)
 	}
 	if err != nil {
 		s.log.Warn("saving link", "error", ente.SafeError(err))
@@ -510,7 +534,7 @@ func (s *Server) finish(ctx context.Context, w http.ResponseWriter, r *http.Requ
 	// Put drops the old library first, so no new request uses it.
 	prev := s.libs.Use(sess.Subject)
 	// Start reading the library now, so the first app request is quick.
-	lib := s.libs.Put(sess.Subject, store.KeyHash(key), secrets)
+	lib := s.libs.Put(sess.Subject, store.KeyHash(key), secrets, perms.String())
 	if prev != nil {
 		s.logout(ctx, sess.Subject, prev.Secrets())
 		s.libs.Release(sess.Subject, prev)
@@ -534,7 +558,37 @@ func (s *Server) finish(ctx context.Context, w http.ResponseWriter, r *http.Requ
 // newKey asks for the master password again: a new key means locking the
 // Ente secrets again, and only the password (or the old key) can open them.
 func (s *Server) newKey(w http.ResponseWriter, r *http.Request, sess session) {
-	s.show(w, r, sess, page{Rekey: true})
+	p := page{Rekey: true}
+	if link, err := s.store.Get(r.Context(), sess.Subject); err == nil && link != nil {
+		p.Choose = link.Effective()
+	}
+	s.show(w, r, sess, p)
+}
+
+// narrow takes permissions away from the key at once; adding one needs a
+// new key (the password), since the granted set is locked with the secrets.
+func (s *Server) narrow(w http.ResponseWriter, r *http.Request, sess session) {
+	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	defer cancel()
+	want := formPerms(r)
+	link, err := s.store.Get(ctx, sess.Subject)
+	switch {
+	case err == nil && (link == nil || link.Broken):
+		s.show(w, r, sess, page{})
+		return
+	case err == nil && !want.Within(link.Effective()):
+		s.show(w, r, sess, page{Problem: "Adding a permission needs a new key: RPCU can't re-lock your keys without your password."})
+		return
+	case err == nil:
+		err = s.store.Narrow(ctx, sess.Subject, link.KeyHash, want)
+	}
+	if err != nil {
+		s.log.Warn("narrowing permissions", "error", ente.SafeError(err))
+		s.show(w, r, sess, page{Problem: "The permissions could not be saved. Try again in a minute."})
+		return
+	}
+	s.log.Info("permissions narrowed", "sub", sess.Subject)
+	s.show(w, r, sess, page{Notice: "Saved: the key's permissions changed at once."})
 }
 
 func (s *Server) unlink(w http.ResponseWriter, r *http.Request, sess session) {
@@ -549,7 +603,7 @@ func (s *Server) unlink(w http.ResponseWriter, r *http.Request, sess session) {
 		s.show(w, r, sess, page{Problem: "The connection could not be removed. Try again in a minute."})
 		return
 	}
-	s.setPending(sess.Subject, nil)
+	s.setPending(sess.Subject, nil, nil)
 	s.act.Forget(sess.Subject)
 	notice := "Disconnected: the bridge forgot your locked keys and your API key. " +
 		"Its Ente session can't be unlocked by anyone anymore; you can also end it in RPCU Photos (Settings → Active sessions)."

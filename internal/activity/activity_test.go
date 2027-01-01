@@ -43,7 +43,7 @@ func TestRecordAndFlush(t *testing.T) {
 	s.Now = func() time.Time { return now }
 	key := store.NewKey()
 	hash := store.KeyHash(key)
-	_ = s.Save(ctx, "sub-ana", "ana@example.com", ente.Secrets{}, key)
+	_ = s.Save(ctx, "sub-ana", "ana@example.com", ente.Secrets{}, key, nil)
 	for _, k := range []Kind{Read, Read, Upload, Edit, Trash} {
 		tr.Record("sub-ana", hash, k, Internet, "TREK/2")
 	}
@@ -80,8 +80,8 @@ func TestExpire(t *testing.T) {
 	s := store.NewMemory()
 	s.Now = clock
 	old, used := store.NewKey(), store.NewKey()
-	_ = s.Save(ctx, "sub-old", "o@example.com", ente.Secrets{}, old)
-	_ = s.Save(ctx, "sub-used", "u@example.com", ente.Secrets{}, used)
+	_ = s.Save(ctx, "sub-old", "o@example.com", ente.Secrets{}, old, nil)
+	_ = s.Save(ctx, "sub-used", "u@example.com", ente.Secrets{}, used, nil)
 	usedHash := store.KeyHash(used)
 	now = now.Add(80 * 24 * time.Hour)
 	tr.Record("sub-used", usedHash, Read, Inside, "Dawarich")
@@ -121,7 +121,7 @@ func TestActivityPerKey(t *testing.T) {
 	tr := New(nil)
 	s := store.NewMemory()
 	oldKey, newKey := store.NewKey(), store.NewKey()
-	_ = s.Save(ctx, "sub-ana", "ana@example.com", ente.Secrets{}, newKey)
+	_ = s.Save(ctx, "sub-ana", "ana@example.com", ente.Secrets{}, newKey, nil)
 	tr.Record("sub-ana", store.KeyHash(oldKey), Upload, Internet, "Old")
 	tr.Record("sub-ana", store.KeyHash(newKey), Read, Inside, "New")
 	if tr.Pending("sub-ana", store.KeyHash(newKey)).Uploads != 0 {

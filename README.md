@@ -26,7 +26,12 @@ Dawarich or TREK: the bridge looks like an Immich server to them.
    Accounts confirming logins by email, or with a passkey, can't connect: the
    page says so. So can't accounts whose password settings would need more
    than 1 GiB (memory × passes above 4 GiB, or more than 16 passes).
-3. Copy the API key (shown once) and the address into the app:
+3. Choose what the key may do besides seeing (default: see only): **Upload**,
+   **Change** (favourite, archive, date, place, description, albums), **Move
+   to trash**; or the presets *See only* and *See and change everything*.
+   Dawarich only reads (See is enough); TREK reads, and uploads if you use
+   its photo upload (See + Upload).
+4. Copy the API key (shown once) and the address into the app:
    - Dawarich: Settings → Integrations → Immich, `http://ente-immich.ente.svc:8081`.
    - TREK: Settings → Photo providers → Immich, `https://photos-api.rpcu.io/immich`.
    - Other Immich apps: the address as server URL, the key as API key.
@@ -47,33 +52,40 @@ carry their assets (TREK reads `GET /api/albums/{id}` that way), search has
 `albumIds` and `visibility`, and the timeline bucket is the columnar format
 of Immich 1.133 and later.
 
-| Endpoint | Used by | Notes |
-| --- | --- | --- |
-| `GET /api/server/ping`, `/version`, `/features`, `/config`, `/media-types` | all clients (no key) | fixed answers; features say no faces, no smart search |
-| `GET /api/server/about` | clients' about pages | |
-| `GET /api/users/me` | TREK (connection test), kiosks | id from the Ente user id, name = email's local part |
-| `POST /api/search/metadata` | Dawarich, TREK | filters: `takenAfter/Before`, `albumIds`, `type`, `isFavorite`, `isArchived`, `visibility`, `originalFileName`, `id`, `withExif`, `order`, `page`/`size` (max 1000). Without `albumIds`: the person's own photos; with: those albums, shared ones included |
-| `POST /api/search/random` | photo frames | same filters, `size` max 1000, not archived by default |
-| `GET /api/timeline/buckets` | TREK | `[{timeBucket: "YYYY-MM-01T00:00:00.000Z", count}]` by local month; `albumId`, `isFavorite`, `isArchived`, `visibility`, `order` |
-| `GET /api/timeline/bucket?timeBucket=` | Immich-style timelines | columnar (one array per field); accepts `2024-05` or `2024-05-01…` |
-| `GET /api/assets/{id}` | TREK | full `AssetResponseDto`; camera details are null (Ente doesn't keep them in its metadata) |
-| `GET /api/assets/{id}/thumbnail?size=` | Dawarich, TREK, frames | `thumbnail`/`preview`: Ente's thumbnail (JPEG). `fullsize`: the original for JPEG/PNG/WebP/GIF/AVIF, else the thumbnail |
-| `GET /api/assets/{id}/original` | TREK, frames | decrypted while streaming, one `Range` (several: the whole file; a seek past 1000 unread 4 MiB chunks: 416); live photos: the still image (zip up to 50 MiB, 16 parts) |
-| `GET /api/assets/{id}/video/playback` | TREK | the original video (no transcoding), `Range` supported |
-| `GET /api/albums` (`?shared=true`, `?assetId=`) | TREK | own albums, or albums shared with the person. Favorites, uncategorized and hidden are not albums |
-| `GET /api/albums/{id}` (`?withoutAssets=true`) | TREK | with its assets (Immich 2.x shape) |
-| `GET /api/albums/statistics` | clients | `owned`, `shared`, `notShared` |
-| `GET /api/map/markers` | map views | located photos: `isArchived`, `isFavorite`, `fileCreatedAfter/Before` |
-| `GET /api/people` | clients | always empty (stub, see below) |
-| `POST /api/assets` (multipart `assetData` + `fileCreatedAt`, `fileModifiedAt`, `filename`, `isFavorite`, `visibility`) | uploaders, mobile apps | encrypted like Ente's apps into the person's Uncategorized; `201 {id, status:"created"}`, or `200 {id, status:"duplicate"}` when the same content (Ente's BLAKE2b hash) is already theirs. Date and place from the JPEG's EXIF when present. Up to 4 GiB (413 above) |
-| `POST /api/assets/bulk-upload-check`, `POST /api/assets/exist` | uploaders | everything accepted / nothing exists (Ente has no SHA-1 or device ids); duplicates are caught on upload |
-| `PUT /api/assets/{id}`, `PUT /api/assets` (`ids`) | clients | `isFavorite` (Ente's Favorites, made if missing), `visibility` `archive`/`timeline` (or `isArchived`), `dateTimeOriginal`, `latitude`+`longitude`, `description`; own photos only (403 for others'). The single form answers the asset, the bulk one 204 |
-| `DELETE /api/assets` (`ids`, `force`) | clients | moves own photos to Ente's trash (restorable there). `force` is ignored: the bridge never deletes for good |
-| `POST /api/albums` (`albumName`, `description`, `assetIds`) | clients | a new album with the person's own photos; `albumUsers` refused (share in RPCU Photos) |
-| `PATCH /api/albums/{id}` | clients | `albumName`, `description`; the owner only |
-| `DELETE /api/albums/{id}` | clients | the album goes, its photos stay (moved to another of the owner's collections, Uncategorized at worst); the owner only |
-| `PUT`, `DELETE /api/albums/{id}/assets` (`ids`) | clients | add own photos (album owner, collaborator or admin), remove without deleting; per asset `{id, success, error}` with `duplicate`, `no_permission`, `not_found` |
-| anything else under `/api` | | `404 {"message":"Not supported by the Ente bridge"}` |
+| Endpoint | Permission | Used by | Notes |
+| --- | --- | --- | --- |
+| `GET /api/server/ping`, `/version`, `/features`, `/config`, `/media-types` | none (no key) | all clients (no key) | fixed answers; features say no faces, no smart search |
+| `GET /api/server/about` | See (`server.about`) | clients' about pages | |
+| `GET /api/users/me` | See (`user.read`) | TREK (connection test), kiosks | id from the Ente user id, name = email's local part |
+| `POST /api/search/metadata` | See (`asset.read`) | Dawarich, TREK | filters: `takenAfter/Before`, `albumIds`, `type`, `isFavorite`, `isArchived`, `visibility`, `originalFileName`, `id`, `withExif`, `order`, `page`/`size` (max 1000). Without `albumIds`: the person's own photos; with: those albums, shared ones included |
+| `POST /api/search/random` | See (`asset.read`) | photo frames | same filters, `size` max 1000, not archived by default |
+| `GET /api/timeline/buckets` | See (`timeline.read`) | TREK | `[{timeBucket: "YYYY-MM-01T00:00:00.000Z", count}]` by local month; `albumId`, `isFavorite`, `isArchived`, `visibility`, `order` |
+| `GET /api/timeline/bucket?timeBucket=` | See (`timeline.read`) | Immich-style timelines | columnar (one array per field); accepts `2024-05` or `2024-05-01…` |
+| `GET /api/assets/{id}` | See (`asset.read`) | TREK | full `AssetResponseDto`; camera details are null (Ente doesn't keep them in its metadata) |
+| `GET /api/assets/{id}/thumbnail?size=` | See (`asset.view`) | Dawarich, TREK, frames | `thumbnail`/`preview`: Ente's thumbnail (JPEG). `fullsize`: the original for JPEG/PNG/WebP/GIF/AVIF, else the thumbnail |
+| `GET /api/assets/{id}/original` | See (`asset.download`) | TREK, frames | decrypted while streaming, one `Range` (several: the whole file; a seek past 1000 unread 4 MiB chunks: 416); live photos: the still image (zip up to 50 MiB, 16 parts) |
+| `GET /api/assets/{id}/video/playback` | See (`asset.view`) | TREK | the original video (no transcoding), `Range` supported |
+| `GET /api/albums` (`?shared=true`, `?assetId=`) | See (`album.read`) | TREK | own albums, or albums shared with the person. Favorites, uncategorized and hidden are not albums |
+| `GET /api/albums/{id}` (`?withoutAssets=true`) | See (`album.read`) | TREK | with its assets (Immich 2.x shape) |
+| `GET /api/albums/statistics` | See (`album.statistics`) | clients | `owned`, `shared`, `notShared` |
+| `GET /api/map/markers` | See (`map.read`) | map views | located photos: `isArchived`, `isFavorite`, `fileCreatedAfter/Before` |
+| `GET /api/people` | See (`person.read`) | clients | always empty (stub, see below) |
+| `POST /api/assets` (multipart `assetData` + `fileCreatedAt`, `fileModifiedAt`, `filename`, `isFavorite`, `visibility`) | Upload (`asset.upload`) | uploaders, mobile apps | encrypted like Ente's apps into the person's Uncategorized; `201 {id, status:"created"}`, or `200 {id, status:"duplicate"}` when the same content (Ente's BLAKE2b hash) is already theirs. Date and place from the JPEG's EXIF when present. Up to 4 GiB (413 above) |
+| `POST /api/assets/bulk-upload-check`, `POST /api/assets/exist` | Upload (`asset.upload`) | uploaders | everything accepted / nothing exists (Ente has no SHA-1 or device ids); duplicates are caught on upload |
+| `PUT /api/assets/{id}`, `PUT /api/assets` (`ids`) | Change (`asset.update`) | clients | `isFavorite` (Ente's Favorites, made if missing), `visibility` `archive`/`timeline` (or `isArchived`), `dateTimeOriginal`, `latitude`+`longitude`, `description`; own photos only (403 for others'). The single form answers the asset, the bulk one 204 |
+| `DELETE /api/assets` (`ids`, `force`) | Move to trash (`asset.delete`) | clients | moves own photos to Ente's trash (restorable there). `force` is ignored: the bridge never deletes for good |
+| `POST /api/albums` (`albumName`, `description`, `assetIds`) | Change (`album.create`) | clients | a new album with the person's own photos; `albumUsers` refused (share in RPCU Photos) |
+| `PATCH /api/albums/{id}` | Change (`album.update`) | clients | `albumName`, `description`; the owner only |
+| `DELETE /api/albums/{id}` | Change (`album.delete`) | clients | the album goes, its photos stay (moved to another of the owner's collections, Uncategorized at worst); the owner only |
+| `PUT`, `DELETE /api/albums/{id}/assets` (`ids`) | Change (`albumAsset.create`, `albumAsset.delete`) | clients | add own photos (album owner, collaborator or admin), remove without deleting; per asset `{id, success, error}` with `duplicate`, `no_permission`, `not_found` |
+| `GET /api/api-keys/me` | See (`apiKey.read`) | clients checking their key | Immich's `ApiKeyResponseDto`: `id` (UUID-shaped, from the key's hash), `name` "RPCU bridge", `createdAt`, `updatedAt`, `permissions` (the Immich names the key covers) |
+| anything else under `/api` |  | | `404 {"message":"Not supported by the Ente bridge"}` |
+
+A key is made with **See** (every key) and any of **Upload**, **Change**
+and **Move to trash**. A request the key isn't allowed gets Immich's
+answer, `403 {"message":"Missing required permission: asset.upload","error":"Forbidden","statusCode":403}`,
+before its Ente keys are opened or museum is called. The Immich names are
+those of Immich 2.0's `Permission` enum.
 
 Ids are UUID-shaped (`00000000-0000-4000-8000-<hex Ente id>` for assets,
 `…-a000-…` albums, `…-b000-…` users), since some clients parse them as UUIDs.
@@ -110,6 +122,17 @@ one later), JPEG/PNG/GIF/WebP a real one (720 px, like Ente's).
   (nothing reaches museum); a photo or album they see but don't own answers
   403 (museum's own rules apply too: only owners edit photos and albums,
   collaborators add their own photos).
+- **Permissions per key**, checked before anything else (see Endpoints).
+  The set the key was made with is part of the inner layer's associated
+  data (`<subject>\x00perms=<sorted names>`), and stored in `granted`; what
+  the key may do now is in `perms`. What counts is `perms ∩ granted`, and
+  also never beyond the set the secrets were opened with (kept with the
+  library in memory). So a database writer can only narrow a key: a
+  widened `perms` is cut back, a changed `granted` makes the secrets
+  refuse to open. Taking a permission away on the page applies at the
+  next request, no password; adding one needs New key (the master
+  password), because the set is locked with the secrets. A row without
+  `granted` (from before permissions) asks to connect again.
 - **Only your API key unlocks your Ente keys.** The session token and keys
   are locked twice, each layer XChaCha20-Poly1305 with a random nonce and
   your subject as associated data:
@@ -150,7 +173,8 @@ one later), JPEG/PNG/GIF/WebP a real one (720 px, like Ente's).
 - **Stored** (own Postgres database `ente_immich`): your RPCU subject and
   email, your locked Ente session token and keys (above), the salt, the
   SHA-256 of your API key, when it was made and its activity (last use,
-  where from, the app's name, four counters). Switched-off keys leave a
+  where from, the app's name, four counters) and its permissions (`granted`,
+  `perms`). Switched-off keys leave a
   tombstone (subject, key hash, date) for 180 days, only to explain the
   401. Tables `links` and `tombstones` are created, and new columns added,
   at start (`ADD COLUMN IF NOT EXISTS`). At each start the bridge revokes `CONNECT`/`TEMPORARY` on its database
@@ -236,14 +260,16 @@ one later), JPEG/PNG/GIF/WebP a real one (720 px, like Ente's).
     subjects, key hashes, activity. No Ente token or key: the outer layer
     needs the seal key, the inner one the API key.
   - *The database and the seal key* (the bridge's Kubernetes secret): the
-    same. The outer layer opens; the inner one still needs each person's
+    same, and write access to the database only lets keys lose
+    permissions, never gain them. The outer layer opens; the inner one still needs each person's
     API key, which is stored nowhere.
   - *The bridge's memory* (a dump of the running pod, root on its node):
     the Ente sessions and keys of people whose apps used their key in the
     last hour, and the photo list and photos being served. That is the
     remaining exposure. Others' keys are still locked.
-  - *One API key*: that person's library through the API (read, upload,
-    edit, move to trash; what it trashes stays restorable for 30 days)
+  - *One API key*: that person's library through the API, as far as its
+    permissions go (see only by default; what it trashes stays
+    restorable for 30 days)
     until New key, Disconnect or 90 days unused. Alone it opens nothing
     (the locked row is in the database). With the database and the seal
     key too, it opens that one person's Ente session.
