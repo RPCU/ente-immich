@@ -36,6 +36,8 @@ const (
 	linkWindow   = 15 * time.Minute
 	// pendingTTL is how long a login waits for its two-factor code.
 	pendingTTL = 5 * time.Minute
+	// argonWait is how long a connection waits for the login slot.
+	argonWait = 20 * time.Second
 )
 
 // Authenticator signs people in. *auth.Auth is the real one.
@@ -232,7 +234,7 @@ func (s *Server) render(w http.ResponseWriter, status int, p page) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(status)
 	if err := s.tmpl.ExecuteTemplate(w, "page.html", p); err != nil {
-		s.log.Warn("render", "error", err)
+		s.log.Warn("render", "error", ente.SafeError(err))
 	}
 }
 
@@ -252,12 +254,12 @@ func (s *Server) show(w http.ResponseWriter, r *http.Request, sess session, extr
 	defer cancel()
 	link, err := s.store.Get(ctx, sess.Subject)
 	if err != nil {
-		s.log.Warn("reading links", "error", err)
+		s.log.Warn("reading links", "error", ente.SafeError(err))
 		s.render(w, http.StatusServiceUnavailable, page{Title: "Unavailable", Problem: "The bridge's database can't be reached. Try again in a minute."})
 		return
 	}
 	p := extra
-	p.Email, p.CSRF, p.PublicURL, p.InternalURL = sess.Email, sess.CSRF, s.cfg.PublicURL, s.cfg.ImmichURL
+	p.Email, p.CSRF, p.PublicURL, p.InternalURL = sess.Email, sess.CSRF, s.cfg.APIPublicURL, s.cfg.ImmichURL
 	if link != nil {
 		p.Linked, p.Broken, p.HasKey, p.Since = true, link.Broken, link.HasKey, link.Created
 		if lib := s.libs.Peek(sess.Subject); lib != nil {
@@ -275,7 +277,7 @@ func (s *Server) show(w http.ResponseWriter, r *http.Request, sess session, extr
 
 func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 	if err := s.auth.Login(w, r, "", false); err != nil {
-		s.log.Warn("login", "error", err)
+		s.log.Warn("login", "error", ente.SafeError(err))
 		s.render(w, http.StatusBadGateway, page{Title: "Sign-in unavailable", Problem: "The RPCU sign-in can't be reached right now. Try again in a minute."})
 	}
 }
@@ -291,7 +293,7 @@ func (s *Server) callback(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	case err != nil:
-		s.log.Warn("sign-in failed", "error", err)
+		s.log.Warn("sign-in failed", "error", ente.SafeError(err))
 		s.render(w, http.StatusBadRequest, page{Title: "Sign-in failed", Problem: "The sign-in did not go through (it may have expired). Start again."})
 		return
 	}
@@ -340,6 +342,8 @@ func (s *Server) setPending(subject string, p *ente.Pending) {
 	}
 	if p != nil {
 		s.pending[subject] = pending{login: p, expires: now.Add(pendingTTL)}
+		// Wiped on time even if nobody comes back.
+		time.AfterFunc(pendingTTL, p.Wipe)
 	}
 }
 
@@ -362,6 +366,8 @@ var linkProblems = map[error]string{
 	ente.ErrEmailMFA:      "Your Ente account confirms every login by email, which the bridge can't do. Turn that off in Ente's settings (or use an authenticator app instead), then connect.",
 	ente.ErrPasskey:       "Your Ente account uses a passkey as second factor, which the bridge can't use. Add an authenticator app in Ente's settings, then connect.",
 	ente.ErrWrongTOTP:     "That code is wrong or expired. Enter the current code from your authenticator app.",
+	ente.ErrUnsupportedKDF: "This account's password settings are not supported by the bridge (they would need more memory than it has). " +
+		"Nothing was changed.",
 }
 
 // throttled starts a login attempt: the rate limit and one key derivation
@@ -372,14 +378,19 @@ func (s *Server) throttled(w http.ResponseWriter, r *http.Request, sess session)
 		s.show(w, r, sess, page{Problem: "Too many attempts. Wait 15 minutes, then try again."})
 		return nil, nil
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Minute)
+	// Wait a little for the one login slot, well within the page's
+	// 30-second write timeout, then say so plainly.
+	wait := time.NewTimer(argonWait)
+	defer wait.Stop()
 	select {
 	case s.argon <- struct{}{}:
-	case <-ctx.Done():
-		cancel()
-		s.show(w, r, sess, page{Problem: "The bridge is busy. Try again in a minute."})
+	case <-wait.C:
+		s.show(w, r, sess, page{Problem: "The bridge is busy connecting someone else. Try again in a minute."})
+		return nil, nil
+	case <-r.Context().Done():
 		return nil, nil
 	}
+	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Minute)
 	return ctx, func() { <-s.argon; cancel() }
 }
 
@@ -444,7 +455,7 @@ func (s *Server) finish(ctx context.Context, w http.ResponseWriter, r *http.Requ
 				return
 			}
 		}
-		s.log.Warn("link failed", "sub", sess.Subject, "error", err)
+		s.log.Warn("link failed", "sub", sess.Subject, "error", ente.SafeError(err))
 		s.show(w, r, sess, page{Problem: "Ente can't be reached right now. Try again in a minute."})
 		return
 	}
@@ -458,7 +469,7 @@ func (s *Server) finish(ctx context.Context, w http.ResponseWriter, r *http.Requ
 		err = s.store.Save(ctx, sess.Subject, sess.Email, secrets, key)
 	}
 	if err != nil {
-		s.log.Warn("saving link", "error", err)
+		s.log.Warn("saving link", "error", ente.SafeError(err))
 		s.logout(ctx, sess.Subject, secrets)
 		s.show(w, r, sess, page{Problem: "The connection could not be saved. Try again in a minute."})
 		return
@@ -473,7 +484,7 @@ func (s *Server) finish(ctx context.Context, w http.ResponseWriter, r *http.Requ
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 		defer cancel()
 		if err := lib.Fresh(ctx); err != nil {
-			s.log.Warn("first sync failed", "sub", sess.Subject, "error", err)
+			s.log.Warn("first sync failed", "sub", sess.Subject, "error", ente.SafeError(err))
 		}
 	}()
 	s.log.Info("linked", "sub", sess.Subject)
@@ -494,7 +505,7 @@ func (s *Server) newKey(w http.ResponseWriter, r *http.Request, sess session) {
 	}
 	key := store.NewKey()
 	if err := s.store.SetKey(ctx, sess.Subject, key); err != nil {
-		s.log.Warn("new key", "error", err)
+		s.log.Warn("new key", "error", ente.SafeError(err))
 		s.show(w, r, sess, page{Problem: "A new key could not be saved. Try again in a minute."})
 		return
 	}
@@ -510,7 +521,7 @@ func (s *Server) unlink(w http.ResponseWriter, r *http.Request, sess session) {
 		err = s.store.Delete(ctx, sess.Subject)
 	}
 	if err != nil {
-		s.log.Warn("unlink", "error", err)
+		s.log.Warn("unlink", "error", ente.SafeError(err))
 		s.show(w, r, sess, page{Problem: "The connection could not be removed. Try again in a minute."})
 		return
 	}
@@ -527,6 +538,6 @@ func (s *Server) unlink(w http.ResponseWriter, r *http.Request, sess session) {
 // the person can end from Ente's settings.
 func (s *Server) logout(ctx context.Context, subject string, secrets ente.Secrets) {
 	if err := s.linker.Logout(ctx, secrets); err != nil {
-		s.log.Warn("ente logout failed", "sub", subject, "error", err)
+		s.log.Warn("ente logout failed", "sub", subject, "error", ente.SafeError(err))
 	}
 }

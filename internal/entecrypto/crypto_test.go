@@ -127,3 +127,17 @@ func TestStreamReaderRefusesTruncationAndBadMACs(t *testing.T) {
 		t.Error("decrypted with a wrong MAC")
 	}
 }
+
+func TestStreamReaderRefusesOtherTags(t *testing.T) {
+	k := key()
+	for _, tag := range []byte{TagPush, TagRekey, TagFinal} {
+		enc, header, _ := NewEncryptor(k)
+		first, _ := enc.Push(make([]byte, PlainChunkSize), tag)
+		last, _ := enc.Push([]byte("end"), TagFinal)
+		d, _ := NewDecryptor(k, header)
+		cipher := append(first, last...)
+		if _, err := io.ReadAll(NewStreamReader(bytes.NewReader(cipher), d, 0, 2)); err == nil {
+			t.Errorf("tag %d mid-stream accepted", tag)
+		}
+	}
+}

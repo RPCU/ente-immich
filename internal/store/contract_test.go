@@ -103,6 +103,14 @@ func TestPostgresStoreContract(t *testing.T) {
 		t.Fatalf("second open: %v", err)
 	}
 	again.Close()
+	var public, schemaCreate bool
+	if err := p.pool.QueryRow(ctx, `SELECT has_database_privilege('public', current_database(), 'CONNECT'),
+  has_schema_privilege('public', 'public', 'CREATE')`).Scan(&public, &schemaCreate); err != nil {
+		t.Fatal(err)
+	}
+	if public || schemaCreate {
+		t.Errorf("PUBLIC can still connect (%v) or create in schema public (%v)", public, schemaCreate)
+	}
 	storeContract(t, p)
 
 	// The stored row never holds a readable secret or the key itself.

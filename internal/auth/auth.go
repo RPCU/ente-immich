@@ -29,7 +29,7 @@ import (
 
 const (
 	// __Secure- (not __Host-) because the cookie is only sent to /callback.
-	loginCookie = "__Secure-ente-immich-login"
+	loginCookie = "__Host-ente-immich-login"
 	loginTTL    = 10 * time.Minute
 	// maxAge is how recently the person must have proven who they are at the
 	// provider (OIDC max_age): the page is about who is at the keyboard now.
@@ -111,14 +111,14 @@ func (a *Auth) setLogin(w http.ResponseWriter, l login) error {
 	// The cookie name is authenticated too.
 	value := base64.RawURLEncoding.EncodeToString(a.aead.Seal(nil, nil, b, []byte(loginCookie)))
 	http.SetCookie(w, &http.Cookie{
-		Name: loginCookie, Value: value, Path: "/callback", MaxAge: int(loginTTL.Seconds()),
+		Name: loginCookie, Value: value, Path: "/", MaxAge: int(loginTTL.Seconds()),
 		Secure: true, HttpOnly: true, SameSite: http.SameSiteLaxMode,
 	})
 	return nil
 }
 
 func (a *Auth) takeLogin(w http.ResponseWriter, r *http.Request) (login, bool) {
-	http.SetCookie(w, &http.Cookie{Name: loginCookie, Path: "/callback", MaxAge: -1, Secure: true, HttpOnly: true, SameSite: http.SameSiteLaxMode})
+	http.SetCookie(w, &http.Cookie{Name: loginCookie, Path: "/", MaxAge: -1, Secure: true, HttpOnly: true, SameSite: http.SameSiteLaxMode})
 	var l login
 	c, err := r.Cookie(loginCookie)
 	if err != nil {

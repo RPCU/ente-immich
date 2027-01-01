@@ -284,3 +284,82 @@ func TestLiveImage(t *testing.T) {
 		t.Errorf("not live: %v", err)
 	}
 }
+
+func (f *fixture) addLive(t *testing.T, entries map[string][]byte) int64 {
+	t.Helper()
+	var buf bytes.Buffer
+	z := zip.NewWriter(&buf)
+	for name, body := range entries {
+		w, _ := z.Create(name)
+		_, _ = w.Write(body)
+	}
+	_ = z.Close()
+	id := f.m.AddFile(f.collection(t, "Camera"), fakemuseum.FileSpec{Name: "live.heic", Live: true, Content: buf.Bytes()})
+	f.clock = f.clock.Add(MaxAge)
+	if err := f.lib.Fresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	return id
+}
+
+func TestLiveImageLimits(t *testing.T) {
+	f := setup(t)
+	many := map[string][]byte{"image.heic": []byte("still")}
+	for i := 0; i < maxLiveEntries; i++ {
+		many["video"+strconv.Itoa(i)+".mov"] = nil
+	}
+	if _, _, err := f.lib.LiveImage(context.Background(), f.addLive(t, many)); !errors.Is(err, errLiveTooManyEntries) {
+		t.Errorf("%d entries: %v", len(many), err)
+	}
+	old := maxLivePhoto
+	maxLivePhoto = 1 << 10
+	t.Cleanup(func() { maxLivePhoto = old })
+	// A small zip whose image expands past the limit.
+	big := map[string][]byte{"image.heic": bytes.Repeat([]byte{0}, 4<<10), "video.mov": []byte("m")}
+	if _, _, err := f.lib.LiveImage(context.Background(), f.addLive(t, big)); !errors.Is(err, errLiveTooLarge) {
+		t.Errorf("expanding image: %v", err)
+	}
+	rnd := make([]byte, 4<<10)
+	_, _ = rand.Read(rnd)
+	if _, _, err := f.lib.LiveImage(
+		context.Background(),
+		f.addLive(t, map[string][]byte{"image.heic": rnd, "video.mov": nil}),
+	); !errors.Is(
+		err,
+		errLiveTooLarge,
+	) {
+		t.Errorf("large zip: %v", err)
+	}
+}
+
+func TestBadMACsAreForgotten(t *testing.T) {
+	f := setup(t)
+	content := make([]byte, entecrypto.PlainChunkSize+100)
+	_, _ = rand.Read(content)
+	id := f.m.AddFile(f.collection(t, "Camera"), fakemuseum.FileSpec{Name: "v.mov", Video: true, Content: content})
+	f.clock = f.clock.Add(MaxAge)
+	if err := f.lib.Fresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	f.lib.macs.put(id, 0, make([]byte, entecrypto.MACSize)) // a wrong MAC
+	file, err := f.lib.Open(context.Background(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	_, _ = file.Seek(entecrypto.PlainChunkSize, io.SeekStart)
+	if _, err := io.ReadAll(file); err == nil {
+		t.Fatal("decrypted with a wrong MAC")
+	}
+	if len(f.lib.macs.get(id, 1)) != 0 {
+		t.Error("the wrong MAC is still cached")
+	}
+	_, _ = file.Seek(entecrypto.PlainChunkSize+1, io.SeekStart)
+	got, err := io.ReadAll(file)
+	if err != nil || !bytes.Equal(got, content[entecrypto.PlainChunkSize+1:]) {
+		t.Errorf("after forgetting: %v", err)
+	}
+	if file.SeekCost(entecrypto.PlainChunkSize) != 0 || file.SeekCost(int64(MaxMACFetches+5)*entecrypto.PlainChunkSize) <= MaxMACFetches {
+		t.Error("seek cost")
+	}
+}

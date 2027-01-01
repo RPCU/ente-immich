@@ -49,7 +49,3 @@ func (a *API) mapMarkers(w http.ResponseWriter, r *http.Request, c caller) {
 	}
 	writeJSON(w, http.StatusOK, out)
 }
-
-func assetInAlbum(asset, album int64) library.Query {
-	return library.Query{ID: asset, AlbumIDs: []int64{album}}
-}

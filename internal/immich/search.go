@@ -41,7 +41,7 @@ func (f *flexInt) UnmarshalJSON(b []byte) error {
 		return nil
 	}
 	n, err := strconv.Atoi(s)
-	f.n, f.set, f.bad = n, true, err != nil || n < 1
+	f.n, f.set, f.bad = n, true, err != nil || n < 1 || n > maxPage
 	return nil
 }
 
@@ -94,6 +94,11 @@ func (b searchBody) query(w http.ResponseWriter) (library.Query, bool) {
 			q.ID = id
 		}
 	}
+	// A set, of at most maxAlbumIDs.
+	if len(b.AlbumIDs) > maxAlbumIDs {
+		writeJSON(w, http.StatusBadRequest, message("Too many albumIds"))
+		return q, false
+	}
 	for _, s := range b.AlbumIDs {
 		id, ok := parseID(albumPrefix, s)
 		if !ok {
@@ -103,6 +108,12 @@ func (b searchBody) query(w http.ResponseWriter) (library.Query, bool) {
 	}
 	return q, true
 }
+
+// maxAlbumIDs and maxPage bound a search.
+const (
+	maxAlbumIDs = 100
+	maxPage     = 1_000_000
+)
 
 func pageSize(n, fallback int) int {
 	if n <= 0 {
@@ -130,8 +141,12 @@ func (a *API) searchMetadata(w http.ResponseWriter, r *http.Request, c caller) {
 		page = body.Page.n
 	}
 	all := c.lib.Search(q)
-	start := min((page-1)*size, len(all))
-	end := min(start+size, len(all))
+	// Overflow-safe: a page past the end is an empty page.
+	start, end := len(all), len(all)
+	if page-1 < len(all)/size+1 {
+		start = min((page-1)*size, len(all))
+		end = min(start+size, len(all))
+	}
 	items := make([]Asset, 0, end-start)
 	for _, it := range all[start:end] {
 		items = append(items, ToAsset(it, withExif))

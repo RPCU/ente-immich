@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -212,7 +213,37 @@ func (c *Client) Diff(ctx context.Context, s Secrets, collectionID, sinceTime in
 }
 
 // maxThumbnail bounds an encrypted thumbnail download (Ente keeps them small).
-const maxThumbnail = 20 << 20
+const maxThumbnail = 2 << 20
+
+// SafeError describes err for the logs: a failed request names its
+// operation and host only, never the path or query (signed addresses carry
+// signatures, the login's attributes query carries the email).
+func SafeError(err error) string {
+	if err == nil {
+		return ""
+	}
+	var ue *url.Error
+	if errors.As(err, &ue) {
+		host := "?"
+		if u, perr := url.Parse(ue.URL); perr == nil {
+			host = u.Host
+		}
+		reason := "failed"
+		switch {
+		case ue.Timeout():
+			reason = "timed out"
+		case errors.Is(ue.Err, context.Canceled):
+			reason = "canceled"
+		default:
+			var op *net.OpError
+			if errors.As(ue.Err, &op) {
+				reason = op.Op + " failed"
+			}
+		}
+		return ue.Op + " " + host + ": " + reason
+	}
+	return err.Error()
+}
 
 // ErrStorageHost means museum handed out an address outside the allowed
 // storage hosts: it is never fetched.

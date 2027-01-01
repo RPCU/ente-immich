@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"net/netip"
 	"net/url"
 	"strings"
 )
@@ -17,6 +18,9 @@ const DefaultEnteAPI = "http://ente-museum.ente.svc:8080"
 
 // DefaultImmichURL is what people type in Dawarich as the Immich address.
 const DefaultImmichURL = "http://ente-immich.ente.svc:8081"
+
+// DefaultAPIPublicURL is the API's address for apps outside RPCU.
+const DefaultAPIPublicURL = "https://photos-immich.rpcu.io"
 
 // DefaultStorageHosts is where museum's signed file addresses may point.
 const DefaultStorageHosts = "photos-s3.rpcu.io"
@@ -45,6 +49,12 @@ type Config struct {
 	// downloads thumbnails and originals from, over https: museum's signed
 	// addresses pointing anywhere else are refused.
 	StorageHosts []string
+	// APIPublicURL is the API's public address, shown to people for apps
+	// outside RPCU (TREK…).
+	APIPublicURL string
+	// TrustedProxies are the peers whose X-Forwarded-For is believed (the
+	// gateway). Empty: X-Forwarded-For is ignored.
+	TrustedProxies []netip.Prefix
 }
 
 // Load reads the configuration and reports every problem at once. Values are
@@ -66,6 +76,7 @@ func Load(getenv func(string) string) (Config, error) {
 		DatabaseURL:  get("DATABASE_URL", ""),
 		EnteAPI:      strings.TrimRight(get("ENTE_API", DefaultEnteAPI), "/"),
 		ImmichURL:    strings.TrimRight(get("IMMICH_URL", DefaultImmichURL), "/"),
+		APIPublicURL: strings.TrimRight(get("API_PUBLIC_URL", DefaultAPIPublicURL), "/"),
 	}
 	var errs []error
 	for _, h := range strings.Split(get("STORAGE_HOSTS", DefaultStorageHosts), ",") {
@@ -92,7 +103,18 @@ func Load(getenv func(string) string) (Config, error) {
 			errs = append(errs, fmt.Errorf("ENTE_IMMICH_%s is required", r.name))
 		}
 	}
-	for _, r := range []struct{ name, value string }{{"PUBLIC_URL", c.PublicURL}, {"OIDC_ISSUER", c.Issuer}} {
+	for _, p := range strings.Split(get("TRUSTED_PROXIES", ""), ",") {
+		if p = strings.TrimSpace(p); p == "" {
+			continue
+		}
+		prefix, err := netip.ParsePrefix(p)
+		if err != nil {
+			errs = append(errs, errors.New("ENTE_IMMICH_TRUSTED_PROXIES must be a comma-separated list of CIDR ranges"))
+			break
+		}
+		c.TrustedProxies = append(c.TrustedProxies, prefix.Masked())
+	}
+	for _, r := range []struct{ name, value string }{{"PUBLIC_URL", c.PublicURL}, {"OIDC_ISSUER", c.Issuer}, {"API_PUBLIC_URL", c.APIPublicURL}} {
 		if u, err := url.Parse(r.value); r.value != "" && (err != nil || u.Scheme != "https" || u.Host == "" || u.RawQuery != "") {
 			errs = append(errs, fmt.Errorf("ENTE_IMMICH_%s must be an https:// address", r.name))
 		}

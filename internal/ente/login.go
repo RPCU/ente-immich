@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"math/big"
 	"net/http"
 	"net/url"
+	"sync"
 
 	"github.com/kong/go-srp"
 
@@ -14,12 +16,13 @@ import (
 
 // Login errors, shown to the person in plain words by the setup page.
 var (
-	ErrNoAccount     = errors.New("no Ente account uses this email")
-	ErrWrongPassword = errors.New("wrong master password")
-	ErrEmailMFA      = errors.New("the account confirms logins by email, which the bridge can't do")
-	ErrPasskey       = errors.New("the account uses a passkey as second factor, which the bridge can't do")
-	ErrNeedTOTP      = errors.New("the account asks for a two-factor code")
-	ErrWrongTOTP     = errors.New("wrong two-factor code")
+	ErrNoAccount      = errors.New("no Ente account uses this email")
+	ErrWrongPassword  = errors.New("wrong master password")
+	ErrEmailMFA       = errors.New("the account confirms logins by email, which the bridge can't do")
+	ErrPasskey        = errors.New("the account uses a passkey as second factor, which the bridge can't do")
+	ErrNeedTOTP       = errors.New("the account asks for a two-factor code")
+	ErrWrongTOTP      = errors.New("wrong two-factor code")
+	ErrUnsupportedKDF = errors.New("this account's password settings are not supported")
 )
 
 type srpAttributes struct {
@@ -54,6 +57,7 @@ type authorization struct {
 // Pending is a login waiting for its two-factor code. It holds the
 // password-derived key: keep it in memory only, briefly, and Wipe it.
 type Pending struct {
+	mu        sync.Mutex
 	sessionID string
 	kek       []byte
 }
@@ -61,7 +65,10 @@ type Pending struct {
 // Wipe zeroes the key a pending login holds.
 func (p *Pending) Wipe() {
 	if p != nil {
+		p.mu.Lock()
+		defer p.mu.Unlock()
 		clear(p.kek)
+		p.kek = nil
 	}
 }
 
@@ -89,6 +96,9 @@ func (c *Client) Login(ctx context.Context, email, password string) (Secrets, *P
 	if a.IsEmailMFAEnabled {
 		return Secrets{}, nil, ErrEmailMFA
 	}
+	if !kdfSupported(a.MemLimit, a.OpsLimit) {
+		return Secrets{}, nil, ErrUnsupportedKDF
+	}
 	kek, err := entecrypto.DeriveArgonKey(password, a.KekSalt, a.MemLimit, a.OpsLimit)
 	if err != nil {
 		return Secrets{}, nil, err
@@ -113,7 +123,12 @@ func (c *Client) Login(ctx context.Context, email, password string) (Secrets, *P
 // CompleteTOTP finishes a login with the account's two-factor code. A wrong
 // code returns ErrWrongTOTP and p stays usable for another try.
 func (c *Client) CompleteTOTP(ctx context.Context, p *Pending, code string) (Secrets, error) {
-	if p == nil || len(p.kek) == 0 {
+	if p == nil {
+		return Secrets{}, errors.New("no login is waiting for a code")
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if len(p.kek) == 0 {
 		return Secrets{}, errors.New("no login is waiting for a code")
 	}
 	var auth authorization
@@ -126,6 +141,20 @@ func (c *Client) CompleteTOTP(ctx context.Context, p *Pending, code string) (Sec
 		return Secrets{}, err
 	}
 	return decryptSecrets(&auth, p.kek)
+}
+
+// Bounds on the Argon2 settings museum asks for: Ente's strongest
+// ("sensitive") is 1 GiB × 4 passes. Anything above would let a museum
+// answer exhaust the bridge's memory or CPU.
+const (
+	maxMemLimit = 1 << 30
+	maxOpsLimit = 16
+	maxWork     = 4 << 30 // memLimit × opsLimit
+)
+
+func kdfSupported(memLimit, opsLimit int) bool {
+	return memLimit >= 1024 && opsLimit >= 1 && memLimit <= maxMemLimit && opsLimit <= maxOpsLimit &&
+		int64(memLimit)*int64(opsLimit) <= maxWork
 }
 
 // srpSession proves the password to museum without sending it, and checks
@@ -147,6 +176,10 @@ func (c *Client) srpSession(ctx context.Context, a *srpAttributes, loginKey []by
 	b, err := base64.StdEncoding.DecodeString(session.SRPB)
 	if err != nil || session.SessionID == "" {
 		return nil, errors.New("ente sent a malformed SRP session")
+	}
+	params := srp.GetParams(4096)
+	if new(big.Int).Mod(new(big.Int).SetBytes(b), params.N).Sign() == 0 {
+		return nil, errors.New("ente sent an invalid SRP value")
 	}
 	client.SetB(b)
 	var auth authorization

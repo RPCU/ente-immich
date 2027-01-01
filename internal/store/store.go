@@ -132,7 +132,13 @@ CREATE TABLE IF NOT EXISTS links (
   updated_at timestamptz NOT NULL DEFAULT now()
 )`
 
-// Open connects and creates the table if needed.
+// lockDown keeps other roles of the cluster out of the bridge's database
+// (the owner runs it at every start; it changes nothing the second time).
+const lockDown = `DO $$ BEGIN EXECUTE format('REVOKE CONNECT, TEMPORARY ON DATABASE %I FROM PUBLIC', current_database()); END $$`
+
+// Open connects and creates the table if needed. The DSN goes to pgx as it
+// is: sslmode, sslrootcert and the rest are pgx's own (e.g.
+// sslmode=verify-full&sslrootcert=/etc/ente-postgres-ca/ca.crt).
 func Open(ctx context.Context, dsn string, sealer *Sealer) (*Postgres, error) {
 	cfg, err := pgxpool.ParseConfig(dsn)
 	if err != nil {
@@ -143,9 +149,11 @@ func Open(ctx context.Context, dsn string, sealer *Sealer) (*Postgres, error) {
 	if err != nil {
 		return nil, err
 	}
-	if _, err := pool.Exec(ctx, schema); err != nil {
-		pool.Close()
-		return nil, err
+	for _, stmt := range []string{schema, lockDown, `REVOKE ALL ON SCHEMA public FROM PUBLIC`} {
+		if _, err := pool.Exec(ctx, stmt); err != nil {
+			pool.Close()
+			return nil, err
+		}
 	}
 	return &Postgres{pool: pool, sealer: sealer}, nil
 }

@@ -14,7 +14,7 @@ func TestLoad(t *testing.T) {
 		"ENTE_IMMICH_PUBLIC_URL":         "https://photos-link.rpcu.io/",
 		"ENTE_IMMICH_OIDC_CLIENT_ID":     "id",
 		"ENTE_IMMICH_OIDC_CLIENT_SECRET": "secret",
-		"ENTE_IMMICH_DATABASE_URL":       "postgres://x",
+		"ENTE_IMMICH_DATABASE_URL":       "postgresql://u:p@db:5432/d?sslmode=verify-full&sslrootcert=/etc/ca.crt",
 		"ENTE_IMMICH_SEAL_KEY":           sealKey,
 	}))
 	if err != nil {
@@ -22,7 +22,8 @@ func TestLoad(t *testing.T) {
 	}
 	if c.Issuer != DefaultIssuer || c.PublicURL != "https://photos-link.rpcu.io" || c.Port != "8080" || c.APIPort != "8081" ||
 		c.EnteAPI != DefaultEnteAPI || c.ImmichURL != DefaultImmichURL || len(c.SealKey) != 32 ||
-		len(c.StorageHosts) != 1 || c.StorageHosts[0] != "photos-s3.rpcu.io" {
+		len(c.StorageHosts) != 1 || c.StorageHosts[0] != "photos-s3.rpcu.io" || c.APIPublicURL != DefaultAPIPublicURL ||
+		len(c.TrustedProxies) != 0 || !strings.Contains(c.DatabaseURL, "sslrootcert=/etc/ca.crt") {
 		t.Errorf("%+v", c)
 	}
 }
@@ -89,5 +90,25 @@ func TestLoadStorageHosts(t *testing.T) {
 		if _, err := Load(env(m)); err == nil || !strings.Contains(err.Error(), "STORAGE_HOSTS") {
 			t.Errorf("%q accepted: %v", bad, err)
 		}
+	}
+}
+
+func TestLoadTrustedProxies(t *testing.T) {
+	m := map[string]string{
+		"ENTE_IMMICH_PUBLIC_URL": "https://x.example", "ENTE_IMMICH_OIDC_CLIENT_ID": "id", "ENTE_IMMICH_SEAL_KEY": sealKey,
+		"ENTE_IMMICH_OIDC_CLIENT_SECRET": "s", "ENTE_IMMICH_DATABASE_URL": "postgres://x",
+		"ENTE_IMMICH_TRUSTED_PROXIES": "10.0.0.0/8, 192.168.1.7/32", "ENTE_IMMICH_API_PUBLIC_URL": "https://api.example/",
+	}
+	c, err := Load(env(m))
+	if err != nil || len(c.TrustedProxies) != 2 || c.TrustedProxies[0].String() != "10.0.0.0/8" || c.APIPublicURL != "https://api.example" {
+		t.Fatalf("%v %v %v", c.TrustedProxies, c.APIPublicURL, err)
+	}
+	m["ENTE_IMMICH_TRUSTED_PROXIES"] = "10.0.0.1"
+	if _, err := Load(env(m)); err == nil || !strings.Contains(err.Error(), "TRUSTED_PROXIES") {
+		t.Errorf("bare address accepted: %v", err)
+	}
+	m["ENTE_IMMICH_TRUSTED_PROXIES"], m["ENTE_IMMICH_API_PUBLIC_URL"] = "", "http://api.example"
+	if _, err := Load(env(m)); err == nil || !strings.Contains(err.Error(), "API_PUBLIC_URL") {
+		t.Errorf("http API address accepted: %v", err)
 	}
 }

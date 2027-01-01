@@ -18,9 +18,13 @@ func (a *API) albums(w http.ResponseWriter, r *http.Request, c caller) {
 		}
 		assetID = id
 	}
+	var holding map[int64]bool
+	if assetID != 0 {
+		holding = c.lib.AlbumsOf(assetID)
+	}
 	out := []Album{}
 	for _, info := range c.lib.Albums(shared) {
-		if assetID != 0 && len(c.lib.Search(assetInAlbum(assetID, info.ID))) == 0 {
+		if holding != nil && !holding[info.ID] {
 			continue
 		}
 		out = append(out, ToAlbum(info, c.link.Email, nil))

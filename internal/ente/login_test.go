@@ -4,7 +4,10 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/RPCU/ente-immich/internal/ente"
 	"github.com/RPCU/ente-immich/internal/fakemuseum"
@@ -108,5 +111,32 @@ func TestStorageOutsideTheAllowedHostsIsRefused(t *testing.T) {
 		if _, err := c.FileURL(context.Background(), s, id); !errors.Is(err, ente.ErrStorageHost) {
 			t.Errorf("%s: %v", base, err)
 		}
+	}
+}
+
+func TestLoginRefusesHugeKeyDerivation(t *testing.T) {
+	m := fakemuseum.New()
+	defer m.Close()
+	c := m.Client()
+	for i, limits := range [][2]int{{2 << 30, 1}, {1 << 30, 5}, {64 << 20, 17}, {512, 1}} {
+		a := m.AddAccount(fmt.Sprintf("a%d@example.com", i), "pw")
+		a.MemLimit, a.OpsLimit = limits[0], limits[1]
+		start := time.Now()
+		if _, _, err := c.Login(context.Background(), a.Email, "pw"); !errors.Is(err, ente.ErrUnsupportedKDF) {
+			t.Errorf("%v: %v", limits, err)
+		}
+		if time.Since(start) > 2*time.Second {
+			t.Errorf("%v: derived anyway", limits)
+		}
+	}
+}
+
+func TestLoginRefusesAnInvalidSRPValue(t *testing.T) {
+	m := fakemuseum.New()
+	defer m.Close()
+	m.AddAccount("ana@example.com", "pw").BadB = true
+	_, _, err := m.Client().Login(context.Background(), "ana@example.com", "pw")
+	if err == nil || !strings.Contains(err.Error(), "invalid SRP value") {
+		t.Errorf("got %v", err)
 	}
 }

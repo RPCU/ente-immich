@@ -4,8 +4,8 @@
 package entecrypto
 
 import (
-	"bytes"
 	"crypto/rand"
+	"crypto/subtle"
 	"encoding/binary"
 	"errors"
 
@@ -223,7 +223,8 @@ func (s *decryptor) Pull(cipher []byte) ([]byte, byte, error) {
 	memZero(poly1305State[:])
 
 	storedMac := c[mlen:]
-	if !bytes.Equal(mac, storedMac) {
+	// Changed from the copy: constant-time tag comparison.
+	if subtle.ConstantTimeCompare(mac, storedMac) != 1 {
 		memZero(mac)
 		return nil, 0, cryptoFailure
 	}

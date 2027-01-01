@@ -113,8 +113,10 @@ func (s *StreamReader) next() {
 		s.err = err
 		return
 	}
+	// Ente only uses message chunks and one final chunk: push and rekey
+	// tags, or a final tag before the end, are refused.
 	last := s.chunk == s.total-1
-	if last != (tag == TagFinal) || (!last && n != CipherChunkSize) {
+	if (tag != TagMessage && tag != TagFinal) || last != (tag == TagFinal) || (!last && n != CipherChunkSize) {
 		s.err = ErrTruncated
 		return
 	}

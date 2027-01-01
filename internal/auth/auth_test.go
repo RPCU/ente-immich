@@ -123,7 +123,7 @@ func startNext(t *testing.T, a *Auth, p *fakeProvider, next string) (*http.Cooki
 		t.Fatalf("%d cookies", len(cookies))
 	}
 	c := cookies[0]
-	if !c.Secure || !c.HttpOnly || c.Path != "/callback" || c.SameSite != http.SameSiteLaxMode || c.MaxAge != 600 {
+	if !c.Secure || !c.HttpOnly || c.Path != "/" || c.Name != "__Host-ente-immich-login" || c.SameSite != http.SameSiteLaxMode || c.MaxAge != 600 {
 		t.Errorf("weak login cookie: %+v", c)
 	}
 	p.nonce = loc.Query().Get("nonce")

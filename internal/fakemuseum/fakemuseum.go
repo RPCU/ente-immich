@@ -43,6 +43,11 @@ type Account struct {
 	TOTP     string
 	EmailMFA bool
 	Passkey  bool
+	// MemLimit and OpsLimit, when set, are the Argon2 settings museum
+	// announces (the login is expected to refuse them before deriving).
+	MemLimit, OpsLimit int
+	// BadB makes museum answer the SRP session with B = N (invalid).
+	BadB bool
 
 	kekSalt, srpSalt, srpUserID string
 	verifier                    []byte
@@ -478,8 +483,12 @@ func (m *Museum) serveMuseum(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusNotFound, map[string]string{"code": "USER_NOT_FOUND"})
 			return
 		}
+		mem, ops := memLimit, opsLimit
+		if a.MemLimit != 0 {
+			mem, ops = a.MemLimit, a.OpsLimit
+		}
 		writeJSON(w, http.StatusOK, map[string]any{"attributes": map[string]any{
-			"srpUserID": a.srpUserID, "srpSalt": a.srpSalt, "memLimit": memLimit, "opsLimit": opsLimit,
+			"srpUserID": a.srpUserID, "srpSalt": a.srpSalt, "memLimit": mem, "opsLimit": ops,
 			"kekSalt": a.kekSalt, "isEmailMFAEnabled": a.EmailMFA,
 		}})
 	case r.URL.Path == "/users/srp/create-session":
@@ -498,7 +507,11 @@ func (m *Museum) serveMuseum(w http.ResponseWriter, r *http.Request) {
 		s.SetA(A)
 		id := rand.Text()
 		m.srpSessions[id] = srpSession{account: a, server: s}
-		writeJSON(w, http.StatusOK, map[string]string{"sessionID": id, "srpB": b64(s.ComputeB())})
+		B := s.ComputeB()
+		if a.BadB {
+			B = srp.GetParams(4096).N.Bytes()
+		}
+		writeJSON(w, http.StatusOK, map[string]string{"sessionID": id, "srpB": b64(B)})
 	case r.URL.Path == "/users/srp/verify-session":
 		s, ok := m.srpSessions[body["sessionID"]]
 		delete(m.srpSessions, body["sessionID"])
@@ -609,7 +622,7 @@ func (m *Museum) servePrivate(w http.ResponseWriter, r *http.Request) {
 		if m.StorageBase != "" {
 			base = m.StorageBase
 		}
-		writeJSON(w, http.StatusOK, map[string]string{"url": fmt.Sprintf("%s/%s/%d?sig=x", base, kind, id)})
+		writeJSON(w, http.StatusOK, map[string]string{"url": fmt.Sprintf("%s/%s/%d?X-Amz-Signature=sekrit", base, kind, id)})
 	default:
 		writeJSON(w, http.StatusNotFound, nil)
 	}

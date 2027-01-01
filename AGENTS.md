@@ -11,6 +11,11 @@
   (setup page, port 8080), `internal/immich` (the API, port 8081),
   `internal/fakemuseum` (tests only).
 - The README's security model and endpoint table must stay true.
+- Configuration (`ENTE_IMMICH_*`, table in the README) includes
+  `API_PUBLIC_URL` (the API's own public host, shown on the page),
+  `TRUSTED_PROXIES` (CIDRs whose `X-Forwarded-For` is believed; empty:
+  ignored) and `STORAGE_HOSTS` (where downloads may go). Add new ones to
+  `internal/config`, its test and the README together.
 
 ## Check
 
@@ -30,6 +35,10 @@ devenv shell -- bash -c 'gofumpt -l . && golines --max-len=160 --dry-run . && go
   on every path. Connections only for the session's verified email.
 - Storage downloads only through `ente.Client.Open` (allowlist, https, no
   redirects). Outbound requests have timeouts and size caps.
+- Log errors through `ente.SafeError` (a failed request's host only).
+- Media is inline only for the types in `immich.inlineTypes`; everything
+  else is an `application/octet-stream` attachment.
+- A valid API key is looked up before any failed-auth limit applies.
 - Port 8080 never routes `/api`; 8081 only `/api` and `/healthz` (tests).
 - Pushing to `main` builds `zot.rpcu.io/public/ente-immich:<8-char SHA>`
   (tests first). atlas pins the tag in `clusters/production/ente`.

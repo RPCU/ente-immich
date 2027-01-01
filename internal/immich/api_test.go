@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -77,7 +78,7 @@ func setup(t *testing.T) *fixture {
 			t.Fatal(err)
 		}
 		*key = store.NewKey()
-		if err := f.store.Save(context.Background(), "sub-"+email, email, s, *key); err != nil {
+		if err := f.store.Save(context.Background(), "sub-"+strings.Split(email, "@")[0], email, s, *key); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -88,7 +89,12 @@ func setup(t *testing.T) *fixture {
 		}
 		return a
 	}
-	f.api = New(slog.New(slog.NewJSONHandler(f.logs, &slog.HandlerOptions{ReplaceAttr: noTime})), f.store, libs)
+	f.api = New(
+		slog.New(slog.NewJSONHandler(f.logs, &slog.HandlerOptions{ReplaceAttr: noTime})),
+		f.store,
+		libs,
+		Options{TrustedProxies: []netip.Prefix{netip.MustParsePrefix("127.0.0.0/8")}},
+	)
 	f.srv = httptest.NewServer(f.api.Handler())
 	t.Cleanup(f.srv.Close)
 	return f
@@ -168,6 +174,8 @@ func TestAuth(t *testing.T) {
 	}
 }
 
+// Wrong keys are limited per client; a valid key from the same client
+// keeps working (it is looked up first).
 func TestFailedAuthIsRateLimited(t *testing.T) {
 	f := setup(t)
 	for i := 0; i < failedAuthLimit; i++ {
@@ -175,16 +183,19 @@ func TestFailedAuthIsRateLimited(t *testing.T) {
 			t.Fatalf("attempt %d: %d", i, res.StatusCode)
 		}
 	}
-	if res, _ := f.do(t, "GET", "/api/users/me", f.keyAna, nil, "X-Forwarded-For", "203.0.113.9"); res.StatusCode != 429 {
+	if res, _ := f.do(t, "GET", "/api/users/me", "rpcu_imm_wrong", nil, "X-Forwarded-For", "203.0.113.9"); res.StatusCode != 429 {
 		t.Errorf("after %d failures: %d", failedAuthLimit, res.StatusCode)
 	}
-	if res, _ := f.do(t, "GET", "/api/users/me", f.keyAna, nil, "X-Forwarded-For", "198.51.100.1"); res.StatusCode != 200 {
+	if res, _ := f.do(t, "GET", "/api/users/me", f.keyAna, nil, "X-Forwarded-For", "203.0.113.9"); res.StatusCode != 200 {
+		t.Errorf("a valid key from the limited client: %d", res.StatusCode)
+	}
+	if res, _ := f.do(t, "GET", "/api/users/me", "rpcu_imm_wrong", nil, "X-Forwarded-For", "198.51.100.1"); res.StatusCode != 401 {
 		t.Errorf("another client: %d", res.StatusCode)
 	}
 }
 
-// A client can't dodge the limit by sending its own X-Forwarded-For: only the
-// entry the gateway appends (the last one) counts.
+// Behind the trusted gateway, only the entry it appends counts; a client's
+// own X-Forwarded-For entries can't pick the bucket.
 func TestSpoofedForwardedForDoesNotEscapeTheLimit(t *testing.T) {
 	f := setup(t)
 	for i := 0; i < failedAuthLimit; i++ {
@@ -193,8 +204,56 @@ func TestSpoofedForwardedForDoesNotEscapeTheLimit(t *testing.T) {
 			t.Fatalf("attempt %d: %d", i, res.StatusCode)
 		}
 	}
-	if res, _ := f.do(t, "GET", "/api/users/me", f.keyAna, nil, "X-Forwarded-For", "10.9.9.9, 203.0.113.9"); res.StatusCode != 429 {
+	if res, _ := f.do(t, "GET", "/api/users/me", "rpcu_imm_wrong", nil, "X-Forwarded-For", "10.9.9.9, 203.0.113.9"); res.StatusCode != 429 {
 		t.Errorf("spoofed first entries escaped the limit: %d", res.StatusCode)
+	}
+}
+
+// From a peer that is not a trusted proxy, X-Forwarded-For is ignored.
+func TestForwardedForIgnoredFromUntrustedPeers(t *testing.T) {
+	f := setup(t)
+	f.api.trusted = nil
+	for i := 0; i < failedAuthLimit; i++ {
+		f.do(t, "GET", "/api/users/me", "rpcu_imm_wrong", nil, "X-Forwarded-For", fmt.Sprintf("198.51.100.%d", i))
+	}
+	if res, _ := f.do(t, "GET", "/api/users/me", "rpcu_imm_wrong", nil, "X-Forwarded-For", "192.0.2.77"); res.StatusCode != 429 {
+		t.Errorf("a new X-Forwarded-For escaped the limit: %d", res.StatusCode)
+	}
+}
+
+// Past the global budget, wrong keys are delayed, not refused.
+func TestInvalidBudgetOnlyDelays(t *testing.T) {
+	f := setup(t)
+	f.api.invalid = newLimiter(2, time.Minute)
+	delays := 0
+	f.api.delay = func(context.Context) { delays++ }
+	for i := 0; i < 4; i++ {
+		if res, _ := f.do(t, "GET", "/api/users/me", "rpcu_imm_wrong", nil, "X-Forwarded-For", fmt.Sprintf("198.51.100.%d", i)); res.StatusCode != 401 {
+			t.Errorf("attempt %d: %d", i, res.StatusCode)
+		}
+	}
+	if delays != 2 {
+		t.Errorf("%d delays", delays)
+	}
+	if res, _ := f.do(t, "GET", "/api/users/me", f.keyAna, nil); res.StatusCode != 200 || delays != 2 {
+		t.Errorf("a valid key: %d, delays %d", res.StatusCode, delays)
+	}
+}
+
+func TestInFlightPerKeyIsCapped(t *testing.T) {
+	f := setup(t)
+	for i := 0; i < keyInFlight; i++ {
+		f.api.enter("sub-ana")
+	}
+	if res, _ := f.do(t, "GET", "/api/users/me", f.keyAna, nil); res.StatusCode != 429 {
+		t.Errorf("ana over the cap: %d", res.StatusCode)
+	}
+	if res, _ := f.do(t, "GET", "/api/users/me", f.keyBo, nil); res.StatusCode != 200 {
+		t.Errorf("bo: %d", res.StatusCode)
+	}
+	f.api.leave("sub-ana")
+	if res, _ := f.do(t, "GET", "/api/users/me", f.keyAna, nil); res.StatusCode != 200 {
+		t.Errorf("ana after one left: %d", res.StatusCode)
 	}
 }
 
@@ -297,7 +356,7 @@ func TestBrokenLinkAsksToReconnect(t *testing.T) {
 	if res.StatusCode != 401 || !strings.Contains(string(body), "connect your Ente account again") {
 		t.Fatalf("%d %s", res.StatusCode, body)
 	}
-	link, _ := f.store.Get(context.Background(), "sub-ana@example.com")
+	link, _ := f.store.Get(context.Background(), "sub-ana")
 	if !link.Broken {
 		t.Error("link not marked broken")
 	}
@@ -312,7 +371,7 @@ func TestLogsHoldNoSecrets(t *testing.T) {
 	if !strings.Contains(logs, `"route":"POST /api/search/metadata"`) {
 		t.Fatalf("no request log: %s", logs)
 	}
-	link, _ := f.store.Get(context.Background(), "sub-ana@example.com")
+	link, _ := f.store.Get(context.Background(), "sub-ana")
 	for _, secret := range []string{f.keyAna, "rpcu_imm_", "wrongkey", base64.URLEncoding.EncodeToString(link.Secrets.Token), "a.jpg", "48.85", "2.35", "Paris", "?"} {
 		if strings.Contains(logs, secret) {
 			t.Errorf("logs contain %q: %s", secret, logs)
@@ -372,5 +431,73 @@ func TestIDs(t *testing.T) {
 		if (want == 0 && ok) || (want != 0 && got != want) {
 			t.Errorf("%q: %d %v", s, got, ok)
 		}
+	}
+}
+
+// Only allowlisted types are served for display: a "video" named x.html or
+// x.svg is an octet-stream download.
+func TestOnlySafeTypesInline(t *testing.T) {
+	f := setup(t)
+	camera := f.m.Collection("Camera")
+	html := f.m.AddFile(camera, fakemuseum.FileSpec{Name: "x.html", Video: true, Content: []byte("<script>alert(1)</script>")})
+	svg := f.m.AddFile(camera, fakemuseum.FileSpec{Name: "x.svg", Video: true, Content: []byte("<svg/>")})
+	gif := f.m.AddFile(camera, fakemuseum.FileSpec{Name: "x.gif", Content: []byte("GIF89a")})
+	f.api.libs.Forget("sub-ana")
+	for _, tc := range []struct {
+		path, wantType, wantDisposition string
+	}{
+		{"/api/assets/" + AssetID(html) + "/video/playback", "application/octet-stream", "attachment"},
+		{"/api/assets/" + AssetID(svg) + "/original", "application/octet-stream", "attachment"},
+		{"/api/assets/" + AssetID(svg) + "/video/playback", "application/octet-stream", "attachment"},
+		{"/api/assets/" + AssetID(gif) + "/thumbnail?size=fullsize", "image/gif", "inline"},
+		{"/api/assets/" + AssetID(f.ids["b"]) + "/video/playback", "video/quicktime", "inline"},
+	} {
+		res, _ := f.do(t, "GET", tc.path, f.keyAna, nil)
+		if res.StatusCode != 200 || res.Header.Get("Content-Type") != tc.wantType ||
+			!strings.HasPrefix(res.Header.Get("Content-Disposition"), tc.wantDisposition) || res.Header.Get("X-Content-Type-Options") != "nosniff" {
+			t.Errorf("%s: %d %q %q", tc.path, res.StatusCode, res.Header.Get("Content-Type"), res.Header.Get("Content-Disposition"))
+		}
+		if csp := res.Header.Get("Content-Security-Policy"); !strings.Contains(csp, "sandbox") || !strings.Contains(csp, "default-src 'none'") {
+			t.Errorf("CSP %q", csp)
+		}
+	}
+}
+
+func TestHugePagesAndRanges(t *testing.T) {
+	f := setup(t)
+	_, body := f.do(t, "POST", "/api/search/metadata", f.keyAna, map[string]any{"page": maxPage, "size": 1000})
+	if !strings.Contains(string(body), `"items":[]`) {
+		t.Errorf("a page past the end: %s", body)
+	}
+	if res, _ := f.do(t, "POST", "/api/search/metadata", f.keyAna, map[string]any{"page": "9223372036854775807"}); res.StatusCode != 400 {
+		t.Errorf("an absurd page: %d", res.StatusCode)
+	}
+	ids := make([]string, maxAlbumIDs+1)
+	for i := range ids {
+		ids[i] = AlbumID(int64(i + 1))
+	}
+	if res, _ := f.do(t, "POST", "/api/search/metadata", f.keyAna, map[string]any{"albumIds": ids}); res.StatusCode != 400 {
+		t.Errorf("too many albumIds: %d", res.StatusCode)
+	}
+	b := "/api/assets/" + AssetID(f.ids["b"]) + "/video/playback"
+	if res, body := f.do(t, "GET", b, f.keyAna, nil, "Range", "bytes=0-1,4-5"); res.StatusCode != 200 || string(body) != "0123456789movie" {
+		t.Errorf("several ranges: %d %q", res.StatusCode, body)
+	}
+	if res, _ := f.do(t, "GET", b, f.keyAna, nil, "Range", "bytes=9000000000000-"); res.StatusCode != 416 {
+		t.Errorf("far range: %d", res.StatusCode)
+	}
+}
+
+// Failed downloads are logged without their signed address.
+func TestLogsHoldNoSignedAddresses(t *testing.T) {
+	f := setup(t)
+	f.m.Storage.Close()
+	if res, _ := f.do(t, "GET", "/api/assets/"+AssetID(f.ids["a"])+"/thumbnail", f.keyAna, nil); res.StatusCode != 502 {
+		t.Fatalf("%d", res.StatusCode)
+	}
+	logs := f.logs.String()
+	if !strings.Contains(logs, "ente failed") || strings.Contains(logs, "X-Amz-Signature") || strings.Contains(logs, "sekrit") ||
+		strings.Contains(logs, "/thumb/") || strings.Contains(logs, "@example.com") {
+		t.Errorf("logs: %s", logs)
 	}
 }

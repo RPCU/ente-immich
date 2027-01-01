@@ -12,8 +12,9 @@ import (
 	"errors"
 	"io"
 	"log/slog"
-	"net"
+	"math/rand/v2"
 	"net/http"
+	"net/netip"
 	"strings"
 	"sync"
 	"time"
@@ -34,7 +35,25 @@ const (
 	// keyRequestLimit requests per key per minute, then 429: a map or
 	// timeline loads dozens of thumbnails at once, so it is generous.
 	keyRequestLimit = 1200
+	// keyInFlight requests at once per key, then 429 for that key only.
+	keyInFlight = 8
+	// invalidBudget wrong keys per second from everyone together; past it,
+	// each wrong attempt is answered after a random delay of up to a
+	// second (it slows a flood without locking anyone out).
+	invalidBudget = 50
+	// mediaSlots is how many in-memory media jobs (thumbnails, live photos)
+	// run at once, and mediaWait how long a request waits for one.
+	mediaSlots = 16
+	mediaWait  = 10 * time.Second
+	// authTimeout bounds the key lookup and the library refresh.
+	authTimeout = 2 * time.Minute
 )
+
+// Options are the API's settings from the configuration.
+type Options struct {
+	// TrustedProxies are the peers whose X-Forwarded-For is believed.
+	TrustedProxies []netip.Prefix
+}
 
 // API is the Immich-compatible API.
 type API struct {
@@ -43,16 +62,32 @@ type API struct {
 	libs  *library.Registry
 	now   func() time.Time
 
+	trusted  []netip.Prefix
 	failed   *limiter
+	invalid  *limiter
 	requests *limiter
+	media    chan struct{}
+	delay    func(context.Context)
+
+	inFlightMu sync.Mutex
+	inFlight   map[string]int
 }
 
 // New makes the API.
-func New(log *slog.Logger, s store.Store, libs *library.Registry) *API {
+func New(log *slog.Logger, s store.Store, libs *library.Registry, o Options) *API {
 	return &API{
-		log: log, store: s, libs: libs, now: time.Now,
+		log: log, store: s, libs: libs, now: time.Now, trusted: o.TrustedProxies,
 		failed:   newLimiter(failedAuthLimit, time.Minute),
+		invalid:  newLimiter(invalidBudget, time.Second),
 		requests: newLimiter(keyRequestLimit, time.Minute),
+		media:    make(chan struct{}, mediaSlots),
+		inFlight: map[string]int{},
+		delay: func(ctx context.Context) {
+			select {
+			case <-time.After(rand.N(time.Second)):
+			case <-ctx.Done():
+			}
+		},
 	}
 }
 
@@ -105,7 +140,7 @@ func apiHeaders(next http.Handler) http.Handler {
 		h := w.Header()
 		h.Set("X-Content-Type-Options", "nosniff")
 		h.Set("X-Frame-Options", "DENY")
-		h.Set("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'")
+		h.Set("Content-Security-Policy", "default-src 'none'; sandbox; form-action 'none'; frame-ancestors 'none'")
 		h.Set("Referrer-Policy", "no-referrer")
 		h.Set("Cache-Control", "no-store")
 		r.Body = http.MaxBytesReader(w, r.Body, maxBody)
@@ -187,49 +222,76 @@ func apiKey(r *http.Request) string {
 	return q.Get("apiKey")
 }
 
-// clientAddr is the client as the gateway saw it: the LAST X-Forwarded-For
-// entry, the one the gateway appended. Earlier entries come from the client
-// itself and can be anything, so they never pick the rate-limit bucket.
-func clientAddr(r *http.Request) string {
-	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-		last := xff[strings.LastIndex(xff, ",")+1:]
-		if ip := net.ParseIP(strings.TrimSpace(last)); ip != nil {
-			return ip.String()
-		}
-	}
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
+// clientAddr is who is asking: the connection's address, unless that is a
+// trusted proxy (the gateway); then X-Forwarded-For is read from the right,
+// skipping trusted proxies, and the first other address is the client.
+// Entries further left come from the client and are never read.
+func (a *API) clientAddr(r *http.Request) string {
+	peer, err := netip.ParseAddrPort(r.RemoteAddr)
 	if err != nil {
 		return r.RemoteAddr
 	}
-	return host
+	addr := peer.Addr().Unmap()
+	if !a.isTrusted(addr) {
+		return addr.String()
+	}
+	hops := strings.Split(strings.Join(r.Header.Values("X-Forwarded-For"), ","), ",")
+	for i := len(hops) - 1; i >= 0; i-- {
+		hop, err := netip.ParseAddr(strings.TrimSpace(hops[i]))
+		if err != nil {
+			break
+		}
+		addr = hop.Unmap()
+		if !a.isTrusted(addr) {
+			break
+		}
+	}
+	return addr.String()
+}
+
+func (a *API) isTrusted(addr netip.Addr) bool {
+	for _, p := range a.trusted {
+		if p.Contains(addr) {
+			return true
+		}
+	}
+	return false
 }
 
 const relinkMessage = "Ente refused this link: connect your Ente account again on the bridge's page"
 
 // authed finds the person from their API key and makes sure their list is
-// fresh.
+// fresh. A valid key is looked up first and never slowed by others' wrong
+// attempts; wrong keys are limited per client and delayed past a global
+// budget.
 func (a *API) authed(next handler) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		client := clientAddr(r)
-		if a.failed.blocked(client) {
-			writeJSON(w, http.StatusTooManyRequests, message("Too many failed attempts, try again later"))
-			return
-		}
 		key := apiKey(r)
 		if key == "" {
 			writeJSON(w, http.StatusUnauthorized, message("Authentication required"))
 			return
 		}
-		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Minute)
+		client := a.clientAddr(r)
+		authCtx, cancel := context.WithTimeout(r.Context(), authTimeout)
 		defer cancel()
-		link, err := a.store.ByKey(ctx, key)
+		var link *store.Link
+		var err error
+		if store.ValidKey(key) {
+			link, err = a.store.ByKey(authCtx, key)
+		}
 		if err != nil {
-			a.log.Warn("reading links", "error", err)
+			a.log.Warn("reading links", "error", ente.SafeError(err))
 			writeJSON(w, http.StatusServiceUnavailable, message("The bridge's database can't be reached"))
 			return
 		}
 		if link == nil {
-			a.failed.add(client)
+			if !a.failed.add(client) {
+				writeJSON(w, http.StatusTooManyRequests, message("Too many failed attempts, try again later"))
+				return
+			}
+			if !a.invalid.add("all") {
+				a.delay(r.Context())
+			}
 			writeJSON(w, http.StatusUnauthorized, message("Invalid API key"))
 			return
 		}
@@ -237,17 +299,58 @@ func (a *API) authed(next handler) http.HandlerFunc {
 			writeJSON(w, http.StatusTooManyRequests, message("Too many requests, slow down"))
 			return
 		}
+		if !a.enter(link.Subject) {
+			writeJSON(w, http.StatusTooManyRequests, message("Too many requests at once, slow down"))
+			return
+		}
+		defer a.leave(link.Subject)
 		if link.Broken {
 			writeJSON(w, http.StatusUnauthorized, message(relinkMessage))
 			return
 		}
 		lib := a.libs.Get(link.Subject, link.Secrets)
-		if err := lib.Fresh(ctx); err != nil {
-			a.failure(ctx, w, link, err)
+		if err := lib.Fresh(authCtx); err != nil {
+			a.failure(authCtx, w, link, err)
 			return
 		}
-		next(w, r.WithContext(ctx), caller{link: link, lib: lib})
+		// The handler runs on the request's own context: a video may
+		// stream for longer than the lookup was allowed.
+		next(w, r, caller{link: link, lib: lib})
 	}
+}
+
+// enter counts a request of the key in flight, refusing past keyInFlight.
+func (a *API) enter(subject string) bool {
+	a.inFlightMu.Lock()
+	defer a.inFlightMu.Unlock()
+	if a.inFlight[subject] >= keyInFlight {
+		return false
+	}
+	a.inFlight[subject]++
+	return true
+}
+
+func (a *API) leave(subject string) {
+	a.inFlightMu.Lock()
+	defer a.inFlightMu.Unlock()
+	if a.inFlight[subject]--; a.inFlight[subject] <= 0 {
+		delete(a.inFlight, subject)
+	}
+}
+
+// mediaSlot waits for one of the in-memory media slots; release it after.
+// false (and a 503 written) when none frees up in time.
+func (a *API) mediaSlot(w http.ResponseWriter, r *http.Request) (release func(), ok bool) {
+	t := time.NewTimer(mediaWait)
+	defer t.Stop()
+	select {
+	case a.media <- struct{}{}:
+		return func() { <-a.media }, true
+	case <-t.C:
+	case <-r.Context().Done():
+	}
+	writeJSON(w, http.StatusServiceUnavailable, message("The bridge is busy, try again"))
+	return nil, false
 }
 
 // failure answers an error: 404 for what the person can't see, 401 (and a
@@ -260,12 +363,12 @@ func (a *API) failure(ctx context.Context, w http.ResponseWriter, link *store.Li
 	case errors.Is(err, ente.ErrUnauthorized):
 		a.log.Warn("ente refused the token", "sub", link.Subject)
 		if err := a.store.MarkBroken(ctx, link.Subject); err != nil {
-			a.log.Warn("marking link broken", "error", err)
+			a.log.Warn("marking link broken", "error", ente.SafeError(err))
 		}
 		a.libs.Forget(link.Subject)
 		writeJSON(w, http.StatusUnauthorized, message(relinkMessage))
 	default:
-		a.log.Warn("ente failed", "sub", link.Subject, "error", err)
+		a.log.Warn("ente failed", "sub", link.Subject, "error", ente.SafeError(err))
 		writeJSON(w, http.StatusBadGateway, message("Ente can't be reached right now"))
 	}
 }
@@ -298,13 +401,6 @@ func (l *limiter) recent(key string, now time.Time) []time.Time {
 	}
 	l.events[key] = kept
 	return kept
-}
-
-// blocked says key reached the limit.
-func (l *limiter) blocked(key string) bool {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	return len(l.recent(key, l.now())) >= l.max
 }
 
 // add records an event and says whether it was within the limit.

@@ -98,13 +98,30 @@ func (f *File) Read(p []byte) (int, error) {
 	return n, err
 }
 
+// ErrSeekTooFar means a seek would need too many small downloads first.
+var ErrSeekTooFar = errors.New("seek too far into an unread file")
+
+// MaxMACFetches bounds the 16-byte downloads one seek may need.
+const MaxMACFetches = 1000
+
+// SeekCost is how many MAC downloads reading from offset needs.
+func (f *File) SeekCost(offset int64) int64 {
+	chunk := offset / entecrypto.PlainChunkSize
+	return max(0, chunk-int64(len(f.lib.macs.get(f.photo.ID, chunk))))
+}
+
 // start downloads from the chunk holding f.pos on.
 func (f *File) start() error {
 	chunk := f.pos / entecrypto.PlainChunkSize
-	macs, err := f.lib.chunkMACs(f.ctx, f.photo.ID, f.url, chunk)
+	if f.SeekCost(f.pos) > MaxMACFetches {
+		return ErrSeekTooFar
+	}
+	known := f.lib.macs.get(f.photo.ID, chunk)
+	fetched, err := f.lib.fetchMACs(f.ctx, f.url, int64(len(known)), chunk)
 	if err != nil {
 		return err
 	}
+	macs := append(append([][]byte{}, known...), fetched...)
 	d, err := entecrypto.NewDecryptorAt(f.photo.Key, f.photo.FileHeader, macs)
 	if err != nil {
 		return err
@@ -114,15 +131,37 @@ func (f *File) start() error {
 		return err
 	}
 	s := entecrypto.NewStreamReader(body, d, chunk, entecrypto.Chunks(f.cipherSize))
-	id := f.photo.ID
-	s.OnMAC = func(n int64, mac []byte) { f.lib.macs.put(id, n, mac) }
+	id, base := f.photo.ID, int64(len(known))
+	// Fetched MACs are unauthenticated until the chunk after them opens:
+	// only then are they remembered, with each authenticated chunk's.
+	s.OnMAC = func(n int64, mac []byte) {
+		for i, m := range fetched {
+			f.lib.macs.put(id, base+int64(i), m)
+		}
+		fetched = nil
+		f.lib.macs.put(id, n, mac)
+	}
+	f.body, f.reader = body, &dropOnError{r: s, drop: func() { f.lib.macs.drop(id) }}
 	skip := f.pos - chunk*entecrypto.PlainChunkSize
-	if _, err := io.CopyN(io.Discard, s, skip); err != nil {
-		body.Close()
+	if _, err := io.CopyN(io.Discard, f.reader, skip); err != nil {
+		f.closeBody()
 		return err
 	}
-	f.body, f.reader = body, s
 	return nil
+}
+
+// dropOnError forgets a file's MACs when its decryption fails.
+type dropOnError struct {
+	r    io.Reader
+	drop func()
+}
+
+func (d *dropOnError) Read(p []byte) (int, error) {
+	n, err := d.r.Read(p)
+	if err != nil && !errors.Is(err, io.EOF) {
+		d.drop()
+	}
+	return n, err
 }
 
 func (f *File) closeBody() {
@@ -158,6 +197,12 @@ func (c *macCache) get(id, n int64) [][]byte {
 	return m[:n:n]
 }
 
+func (c *macCache) drop(id int64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.files, id)
+}
+
 func (c *macCache) put(id, n int64, mac []byte) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -173,11 +218,12 @@ func (c *macCache) put(id, n int64, mac []byte) {
 	}
 }
 
-// chunkMACs returns the MACs of chunks 0 to n-1, fetching the unknown ones
-// (16 bytes each) from storage.
-func (l *Library) chunkMACs(ctx context.Context, id int64, url string, n int64) ([][]byte, error) {
-	macs := l.macs.get(id, n)
-	for i := int64(len(macs)); i < n; i++ {
+// fetchMACs downloads the MACs of chunks from to to-1 (16 bytes each).
+// They are not authenticated: the caller only trusts them once the next
+// chunk decrypts.
+func (l *Library) fetchMACs(ctx context.Context, url string, from, to int64) ([][]byte, error) {
+	var macs [][]byte
+	for i := from; i < to; i++ {
 		end := (i+1)*entecrypto.CipherChunkSize - 1
 		body, _, err := l.museum.Open(ctx, url, end-entecrypto.MACSize+1, end)
 		if err != nil {
@@ -189,16 +235,20 @@ func (l *Library) chunkMACs(ctx context.Context, id int64, url string, n int64) 
 		if err != nil {
 			return nil, err
 		}
-		l.macs.put(id, i, mac)
 		macs = append(macs, mac)
 	}
 	return macs, nil
 }
 
-// maxLivePhoto bounds a live photo's zip, read whole to take its image out.
-const maxLivePhoto = 200 << 20
-
-var liveEntry = regexp.MustCompile(`^image(\.[a-zA-Z0-9]{1,16})?$`)
+// Live photo limits: the zip is read whole (into memory) to take its image
+// out, so it is bounded, and so is what it expands to.
+var (
+	maxLivePhoto          int64 = 50 << 20
+	maxLiveEntries              = 16
+	liveEntry                   = regexp.MustCompile(`^image(\.[a-zA-Z0-9]{1,16})?$`)
+	errLiveTooLarge             = errors.New("the live photo is too large")
+	errLiveTooManyEntries       = errors.New("the live photo has too many parts")
+)
 
 // ErrNotLive means the photo is not a live photo.
 var ErrNotLive = errors.New("not a live photo")
@@ -215,9 +265,9 @@ func (l *Library) LiveImage(ctx context.Context, id int64) ([]byte, string, erro
 		return nil, "", ErrNotLive
 	}
 	if f.size > maxLivePhoto {
-		return nil, "", errors.New("the live photo is too large")
+		return nil, "", errLiveTooLarge
 	}
-	b, err := io.ReadAll(f)
+	b, err := io.ReadAll(io.LimitReader(f, maxLivePhoto))
 	if err != nil {
 		return nil, "", err
 	}
@@ -225,10 +275,16 @@ func (l *Library) LiveImage(ctx context.Context, id int64) ([]byte, string, erro
 	if err != nil {
 		return nil, "", err
 	}
+	if len(archive.File) > maxLiveEntries {
+		return nil, "", errLiveTooManyEntries
+	}
 	for _, e := range archive.File {
 		m := liveEntry.FindStringSubmatch(e.Name)
-		if m == nil || e.UncompressedSize64 > maxLivePhoto {
+		if m == nil {
 			continue
+		}
+		if e.UncompressedSize64 > uint64(maxLivePhoto) {
+			return nil, "", errLiveTooLarge
 		}
 		r, err := e.Open()
 		if err != nil {
@@ -236,8 +292,11 @@ func (l *Library) LiveImage(ctx context.Context, id int64) ([]byte, string, erro
 		}
 		img, err := io.ReadAll(io.LimitReader(r, maxLivePhoto+1))
 		r.Close()
-		if err != nil || len(img) > maxLivePhoto {
+		if err != nil {
 			return nil, "", errors.New("the live photo's image can't be read")
+		}
+		if int64(len(img)) > maxLivePhoto {
+			return nil, "", errLiveTooLarge
 		}
 		return img, m[1], nil
 	}

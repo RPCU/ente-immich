@@ -5,7 +5,9 @@ import (
 	"mime"
 	"net/http"
 	"path"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/RPCU/ente-immich/internal/ente"
 	"github.com/RPCU/ente-immich/internal/library"
@@ -61,7 +63,12 @@ func (a *API) thumbnail(w http.ResponseWriter, r *http.Request, c caller) {
 			return
 		}
 	}
+	release, ok := a.mediaSlot(w, r)
+	if !ok {
+		return
+	}
 	img, err := c.lib.Thumbnail(r.Context(), item.ID)
+	release()
 	if err != nil {
 		a.failure(r.Context(), w, c.link, err)
 		return
@@ -103,7 +110,12 @@ func (a *API) playback(w http.ResponseWriter, r *http.Request, c caller) {
 func (a *API) serveOriginal(w http.ResponseWriter, r *http.Request, c caller, item library.Item, download bool) {
 	name := item.Name
 	if item.FileType == ente.FileTypeLive {
+		release, ok := a.mediaSlot(w, r)
+		if !ok {
+			return
+		}
 		img, ext, err := c.lib.LiveImage(r.Context(), item.ID)
+		release()
 		if err != nil {
 			a.failure(r.Context(), w, c.link, err)
 			return
@@ -118,7 +130,49 @@ func (a *API) serveOriginal(w http.ResponseWriter, r *http.Request, c caller, it
 		return
 	}
 	defer f.Close()
+	// A seek deep into a file never read needs a small download per earlier
+	// chunk: past library.MaxMACFetches of them, refuse the range.
+	if start, ok := rangeStart(r.Header.Get("Range"), f.Size()); ok && f.SeekCost(start) > library.MaxMACFetches {
+		w.Header().Set("Content-Range", "bytes */"+strconv.FormatInt(f.Size(), 10))
+		writeJSON(w, http.StatusRequestedRangeNotSatisfiable, message("Range too far into the file, read it from the start"))
+		return
+	}
 	a.serve(w, r, name, item, download, f)
+}
+
+// rangeStart is the first byte a single "bytes=" range asks for.
+func rangeStart(h string, size int64) (int64, bool) {
+	spec, ok := strings.CutPrefix(h, "bytes=")
+	if !ok || strings.Contains(spec, ",") {
+		return 0, false
+	}
+	first, last, _ := strings.Cut(spec, "-")
+	if first == "" {
+		n, err := strconv.ParseInt(last, 10, 64)
+		return max(0, size-n), err == nil
+	}
+	n, err := strconv.ParseInt(first, 10, 64)
+	return n, err == nil
+}
+
+// inlineTypes are the only types served for display; anything else (HTML,
+// SVG, XML, PDF, scripts, unknown) is a download of
+// application/octet-stream, whatever the file's name claims.
+var inlineTypes = map[string]bool{
+	"image/jpeg": true, "image/png": true, "image/webp": true, "image/gif": true, "image/avif": true, "image/heic": true,
+	"image/heif": true, "video/mp4": true, "video/quicktime": true, "video/webm": true, "video/x-matroska": true,
+}
+
+// deadlineWriter gives each write a minute, instead of one deadline for a
+// whole video: a stalled reader is cut, a slow one is not.
+type deadlineWriter struct {
+	http.ResponseWriter
+	rc *http.ResponseController
+}
+
+func (d deadlineWriter) Write(b []byte) (int, error) {
+	_ = d.rc.SetWriteDeadline(time.Now().Add(time.Minute))
+	return d.ResponseWriter.Write(b)
 }
 
 type readSeeker interface {
@@ -127,15 +181,23 @@ type readSeeker interface {
 }
 
 func (a *API) serve(w http.ResponseWriter, r *http.Request, name string, item library.Item, download bool, content readSeeker) {
-	mediaHeaders(w, MIMEType(name, item.Video()))
-	disposition := "inline"
+	contentType, disposition := MIMEType(name, item.Video()), "inline"
+	if !inlineTypes[contentType] {
+		contentType, download = "application/octet-stream", true
+	}
+	mediaHeaders(w, contentType)
 	if download {
 		disposition = "attachment"
+	}
+	// Several ranges are answered as one whole response.
+	if strings.Contains(r.Header.Get("Range"), ",") {
+		r.Header.Del("Range")
 	}
 	if v := mime.FormatMediaType(disposition, map[string]string{"filename": name}); v != "" {
 		w.Header().Set("Content-Disposition", v)
 	}
 	// ServeContent answers Range, If-Range and HEAD; a failure after the
 	// headers only cuts the response.
-	http.ServeContent(w, r, "", item.Modified, content)
+	rc := http.NewResponseController(w)
+	http.ServeContent(deadlineWriter{ResponseWriter: w, rc: rc}, r, "", item.Modified, content)
 }

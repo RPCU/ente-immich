@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -40,6 +41,7 @@ type fixture struct {
 	auth   *fakeAuth
 	store  *store.Memory
 	h      http.Handler
+	logs   *bytes.Buffer
 	cookie string
 	csrf   string
 }
@@ -48,11 +50,11 @@ func setup(t *testing.T) *fixture {
 	t.Helper()
 	m := fakemuseum.New()
 	t.Cleanup(m.Close)
-	f := &fixture{m: m, ana: m.AddAccount("ana@example.com", "pw"), store: store.NewMemory()}
+	f := &fixture{m: m, ana: m.AddAccount("ana@example.com", "pw"), store: store.NewMemory(), logs: &bytes.Buffer{}}
 	f.auth = &fakeAuth{id: auth.Identity{Subject: "sub-ana", Email: " Ana@Example.com "}}
-	cfg := config.Config{PublicURL: "https://photos-link.example", ImmichURL: "http://ente-immich.ente.svc:8081"}
+	cfg := config.Config{PublicURL: "https://photos-link.example", APIPublicURL: "https://photos-immich.example", ImmichURL: "http://ente-immich.ente.svc:8081"}
 	c := m.Client()
-	s, err := New(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)), f.auth, c, f.store, library.NewRegistry(c))
+	s, err := New(cfg, slog.New(slog.NewTextHandler(f.logs, nil)), f.auth, c, f.store, library.NewRegistry(c))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -166,7 +168,7 @@ func TestConnectFlow(t *testing.T) {
 	}
 	key := f.connect(t)
 	_, page = f.do(t, "GET", "/", nil)
-	for _, want := range []string{"https://photos-link.example", "http://ente-immich.ente.svc:8081", "Connected since", "Disconnect", "New key", "TREK", "Dawarich"} {
+	for _, want := range []string{"https://photos-immich.example", "http://ente-immich.ente.svc:8081", "Connected since", "Disconnect", "New key", "TREK", "Dawarich"} {
 		if !strings.Contains(page, want) {
 			t.Errorf("linked page lacks %q", want)
 		}
@@ -289,5 +291,21 @@ func TestTheAPIIsNotServedHere(t *testing.T) {
 	}
 	if w, _ := f.do(t, "GET", "/static/copy.js", nil); w.Code != 200 {
 		t.Errorf("copy.js: %d", w.Code)
+	}
+}
+
+// A failed connection is logged without the email (museum's login query
+// carries it) or any address path.
+func TestLogsHoldNoEmail(t *testing.T) {
+	f := setup(t)
+	f.signIn(t)
+	f.m.Server.Close()
+	if _, page := f.post(t, "/link", "password", "pw"); !strings.Contains(page, "be reached right now") {
+		t.Fatal(page)
+	}
+	logs := f.logs.String()
+	if !strings.Contains(logs, "link failed") || strings.Contains(logs, "example.com") || strings.Contains(logs, "srp/attributes") ||
+		strings.Contains(logs, "pw") {
+		t.Errorf("logs: %s", logs)
 	}
 }

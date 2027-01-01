@@ -57,6 +57,8 @@ type Library struct {
 	files    map[int64]*entry
 	since    int64
 	lastSync time.Time
+	// infos summarises each album, computed once per sync.
+	infos map[int64]AlbumInfo
 
 	macs macCache
 }
@@ -143,6 +145,7 @@ func (l *Library) sync(ctx context.Context) error {
 	}
 	l.mu.Lock()
 	l.albums, l.files, l.since, l.lastSync = albums, files, since, l.now()
+	l.infos = l.summarise()
 	l.mu.Unlock()
 	return nil
 }
@@ -236,6 +239,7 @@ func (l *Library) Search(q Query) []Item {
 	defer l.mu.RUnlock()
 	var out []Item
 	name := strings.ToLower(q.Name)
+	q.AlbumIDs = slices.Compact(slices.Sorted(slices.Values(q.AlbumIDs)))
 	for _, e := range l.files {
 		if q.ID != 0 && e.photo.ID != q.ID {
 			continue
@@ -345,7 +349,7 @@ func (l *Library) Albums(shared bool) []AlbumInfo {
 		if !a.IsAlbum() || a.Owned(l.secrets.UserID) == shared {
 			continue
 		}
-		out = append(out, l.albumInfo(a))
+		out = append(out, l.infos[a.ID])
 	}
 	slices.SortFunc(out, func(a, b AlbumInfo) int {
 		if a.Updated != b.Updated {
@@ -364,32 +368,58 @@ func (l *Library) Album(id int64) (AlbumInfo, []Item, error) {
 		l.mu.RUnlock()
 		return AlbumInfo{}, nil, ErrNotFound
 	}
-	info := l.albumInfo(a)
+	info := l.infos[a.ID]
 	l.mu.RUnlock()
 	return info, l.Search(Query{AlbumIDs: []int64{id}}), nil
 }
 
-// albumInfo summarises an album (must hold mu).
-func (l *Library) albumInfo(a *album) AlbumInfo {
-	info := AlbumInfo{Album: a.Album, Mine: a.Owned(l.secrets.UserID)}
-	info.Shared = !info.Mine || len(a.Sharees) > 0
+// summarise counts each album's visible photos, its cover and dates, in
+// one pass over the files (must hold mu for writing).
+func (l *Library) summarise() map[int64]AlbumInfo {
+	infos := make(map[int64]AlbumInfo, len(l.albums))
+	for id, a := range l.albums {
+		info := AlbumInfo{Album: a.Album, Mine: a.Owned(l.secrets.UserID)}
+		info.Shared = !info.Mine || len(a.Sharees) > 0
+		infos[id] = info
+	}
 	for _, e := range l.files {
-		if !e.in[a.ID] {
-			continue
-		}
 		item, ok := l.visible(e)
 		if !ok {
 			continue
 		}
-		info.Count++
-		if info.Start.IsZero() || item.Taken.Before(info.Start) {
-			info.Start = item.Taken
-		}
-		if item.Taken.After(info.End) || (item.Taken.Equal(info.End) && item.ID > info.Cover) {
-			info.End, info.Cover = item.Taken, item.ID
+		for id := range e.in {
+			info, ok := infos[id]
+			if !ok {
+				continue
+			}
+			info.Count++
+			if info.Start.IsZero() || item.Taken.Before(info.Start) {
+				info.Start = item.Taken
+			}
+			if item.Taken.After(info.End) || (item.Taken.Equal(info.End) && item.ID > info.Cover) {
+				info.End, info.Cover = item.Taken, item.ID
+			}
+			infos[id] = info
 		}
 	}
-	return info
+	return infos
+}
+
+// AlbumsOf lists the albums holding a photo the person may see.
+func (l *Library) AlbumsOf(id int64) map[int64]bool {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	out := map[int64]bool{}
+	if e := l.files[id]; e != nil {
+		if _, ok := l.visible(e); ok {
+			for a := range e.in {
+				if al := l.albums[a]; al != nil && al.IsAlbum() {
+					out[a] = true
+				}
+			}
+		}
+	}
+	return out
 }
 
 // Stats is what the setup page shows about a library.
